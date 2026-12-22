@@ -10,9 +10,10 @@ use breez_sdk_spark::sync_storage::{
 	IncomingChange, OutgoingChange, Record, RecordChange, RecordId, UnversionedRecordChange,
 };
 use breez_sdk_spark::{
-	Contact, DepositInfo, ListContactsRequest, Payment, PaymentDetails, PaymentMetadata,
-	SetLnurlMetadataItem, StorageError, StorageListPaymentsRequest, StoredCrossChainSwap,
-	UpdateDepositPayload,
+	AssetFilter, Contact, ConversionFilter, ConversionInfo, ConversionStatus, DepositInfo,
+	ListContactsRequest, Payment, PaymentDetails, PaymentMetadata, PaymentMethod,
+	SetLnurlMetadataItem, StorageError, StorageListPaymentsRequest, StoragePaymentDetailsFilter,
+	StoredCrossChainSwap, UpdateDepositPayload,
 };
 use ldk_node::bitcoin::hashes::Hash;
 use ldk_node::bitcoin::hashes::sha256::Hash as Sha256;
@@ -330,6 +331,26 @@ impl breez_sdk_spark::Storage for SparkStore {
 				.await
 				.map_err(|e| StorageError::Implementation(format!("{e:?}")))?;
 
+		let metadata_keys =
+			KVStore::list(self.store.as_ref(), SPARK_PRIMARY_NAMESPACE, SPARK_METADATA_NAMESPACE)
+				.await
+				.map_err(|e| StorageError::Implementation(format!("{e:?}")))?;
+		let mut metadata_by_payment: HashMap<String, PaymentMetadata> =
+			HashMap::with_capacity(metadata_keys.len());
+		for key in metadata_keys {
+			let data = KVStore::read(
+				self.store.as_ref(),
+				SPARK_PRIMARY_NAMESPACE,
+				SPARK_METADATA_NAMESPACE,
+				&key,
+			)
+			.await
+			.map_err(|e| StorageError::Implementation(format!("{e:?}")))?;
+			if let Ok(meta) = serde_json::from_slice::<PaymentMetadata>(&data) {
+				metadata_by_payment.insert(key, meta);
+			}
+		}
+
 		let mut payments = Vec::with_capacity(keys.len());
 		for key in keys {
 			let data = KVStore::read(
@@ -343,6 +364,12 @@ impl breez_sdk_spark::Storage for SparkStore {
 
 			let payment: breez_sdk_spark::Payment = serde_json::from_slice(&data)
 				.map_err(|e| StorageError::Serialization(format!("{e:?}")))?;
+
+			let metadata = metadata_by_payment.get(&payment.id);
+			if !matches_list_payments_request(&payment, metadata, &request) {
+				continue;
+			}
+
 			payments.push(payment);
 		}
 
@@ -356,7 +383,7 @@ impl breez_sdk_spark::Storage for SparkStore {
 		// apply offset and limit
 		let start = request.offset.unwrap_or(0) as usize;
 		let end = if let Some(l) = request.limit {
-			(start + l as usize).min(payments.len())
+			start.saturating_add(l as usize).min(payments.len())
 		} else {
 			payments.len()
 		};
@@ -996,6 +1023,197 @@ impl breez_sdk_spark::Storage for SparkStore {
 	}
 }
 
+fn is_token_payment(payment: &Payment) -> bool {
+	payment.method == PaymentMethod::Token
+		|| matches!(payment.details, Some(PaymentDetails::Token { .. }))
+}
+
+fn effective_conversion_info<'a>(
+	payment: &'a Payment, metadata: Option<&'a PaymentMetadata>,
+) -> Option<&'a ConversionInfo> {
+	metadata.and_then(|m| m.conversion_info.as_ref()).or(match &payment.details {
+		Some(PaymentDetails::Spark { conversion_info, .. })
+		| Some(PaymentDetails::Token { conversion_info, .. })
+		| Some(PaymentDetails::Lightning { conversion_info, .. }) => conversion_info.as_ref(),
+		_ => None,
+	})
+}
+
+fn matches_conversion_filter(info: Option<&ConversionInfo>, filter: &ConversionFilter) -> bool {
+	match filter {
+		ConversionFilter::AmmRefundNeeded => {
+			matches!(info, Some(ConversionInfo::Amm { status: ConversionStatus::RefundNeeded, .. }))
+		},
+		ConversionFilter::OrchestraPending => matches!(
+			info,
+			Some(ConversionInfo::Orchestra { status, .. })
+				if !matches!(
+					status,
+					ConversionStatus::Completed
+						| ConversionStatus::Failed
+						| ConversionStatus::Refunded
+				)
+		),
+		ConversionFilter::BoltzPending => matches!(
+			info,
+			Some(ConversionInfo::Boltz { status, .. })
+				if !matches!(
+					status,
+					ConversionStatus::Completed
+						| ConversionStatus::Failed
+						| ConversionStatus::Refunded
+				)
+		),
+	}
+}
+
+fn matches_payment_details_filter(
+	payment: &Payment, metadata: Option<&PaymentMetadata>, filter: &StoragePaymentDetailsFilter,
+) -> bool {
+	match filter {
+		StoragePaymentDetailsFilter::Spark { htlc_status, conversion_filter } => {
+			let is_spark = (payment.method == PaymentMethod::Spark
+				|| matches!(payment.details, Some(PaymentDetails::Spark { .. })))
+				&& !is_token_payment(payment);
+			if !is_spark {
+				return false;
+			}
+			if let Some(statuses) = htlc_status {
+				if !statuses.is_empty() {
+					let matched = matches!(
+						&payment.details,
+						Some(PaymentDetails::Spark { htlc_details: Some(htlc), .. })
+							if statuses.contains(&htlc.status)
+					);
+					if !matched {
+						return false;
+					}
+				}
+			}
+			if let Some(cf) = conversion_filter {
+				if !matches_conversion_filter(effective_conversion_info(payment, metadata), cf) {
+					return false;
+				}
+			}
+			true
+		},
+		StoragePaymentDetailsFilter::Token { conversion_filter, tx_hash, tx_type } => {
+			if !is_token_payment(payment) {
+				return false;
+			}
+			if let Some(expected_hash) = tx_hash {
+				let matched = matches!(
+					&payment.details,
+					Some(PaymentDetails::Token { tx_hash, .. }) if tx_hash == expected_hash
+				);
+				if !matched {
+					return false;
+				}
+			}
+			if let Some(expected_type) = tx_type {
+				let matched = matches!(
+					&payment.details,
+					Some(PaymentDetails::Token { tx_type, .. }) if tx_type == expected_type
+				);
+				if !matched {
+					return false;
+				}
+			}
+			if let Some(cf) = conversion_filter {
+				if !matches_conversion_filter(effective_conversion_info(payment, metadata), cf) {
+					return false;
+				}
+			}
+			true
+		},
+		StoragePaymentDetailsFilter::Lightning { htlc_status, conversion_filter } => {
+			let is_lightning = payment.method == PaymentMethod::Lightning
+				|| matches!(payment.details, Some(PaymentDetails::Lightning { .. }));
+			if !is_lightning {
+				return false;
+			}
+			if let Some(statuses) = htlc_status {
+				if !statuses.is_empty() {
+					let matched = matches!(
+						&payment.details,
+						Some(PaymentDetails::Lightning { htlc_details, .. })
+							if statuses.contains(&htlc_details.status)
+					);
+					if !matched {
+						return false;
+					}
+				}
+			}
+			if let Some(cf) = conversion_filter {
+				if !matches_conversion_filter(effective_conversion_info(payment, metadata), cf) {
+					return false;
+				}
+			}
+			true
+		},
+	}
+}
+
+fn matches_list_payments_request(
+	payment: &Payment, metadata: Option<&PaymentMetadata>, request: &StorageListPaymentsRequest,
+) -> bool {
+	if metadata.and_then(|m| m.parent_payment_id.as_ref()).is_some() {
+		return false;
+	}
+	if let Some(ref type_filter) = request.type_filter {
+		if !type_filter.is_empty() && !type_filter.contains(&payment.payment_type) {
+			return false;
+		}
+	}
+	if let Some(ref status_filter) = request.status_filter {
+		if !status_filter.is_empty() && !status_filter.contains(&payment.status) {
+			return false;
+		}
+	}
+	if let Some(from_ts) = request.from_timestamp {
+		if payment.timestamp < from_ts {
+			return false;
+		}
+	}
+	if let Some(to_ts) = request.to_timestamp {
+		if payment.timestamp >= to_ts {
+			return false;
+		}
+	}
+	if let Some(ref asset_filter) = request.asset_filter {
+		match asset_filter {
+			AssetFilter::Bitcoin => {
+				if is_token_payment(payment) {
+					return false;
+				}
+			},
+			AssetFilter::Token { token_identifier } => {
+				if !is_token_payment(payment) {
+					return false;
+				}
+				if let Some(identifier) = token_identifier {
+					let matched = matches!(
+						&payment.details,
+						Some(PaymentDetails::Token { metadata, .. })
+							if metadata.identifier == *identifier
+					);
+					if !matched {
+						return false;
+					}
+				}
+			},
+		}
+	}
+	if let Some(ref details_filters) = request.payment_details_filter {
+		if !details_filters.is_empty()
+			&& !details_filters.iter().any(|f| matches_payment_details_filter(payment, metadata, f))
+		{
+			return false;
+		}
+	}
+	true
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1350,5 +1568,188 @@ mod tests {
 
 		assert!(key.len() <= KVSTORE_NAMESPACE_KEY_MAX_LEN);
 		assert!(key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+	}
+
+	#[tokio::test]
+	async fn list_payments_applies_all_storage_filters() {
+		use breez_sdk_spark::{
+			PaymentStatus, PaymentType, SparkHtlcDetails, SparkHtlcStatus, Storage, TokenMetadata,
+			TokenTransactionType,
+		};
+
+		let (store, path) = test_store();
+
+		let btc_lightning = Payment {
+			id: "btc-ln".to_string(),
+			payment_type: PaymentType::Receive,
+			status: PaymentStatus::Completed,
+			amount: 50_000,
+			fees: 100,
+			timestamp: 1_000,
+			method: PaymentMethod::Lightning,
+			details: Some(PaymentDetails::Lightning {
+				description: None,
+				invoice: "lnbc1...".to_string(),
+				destination_pubkey: "02".to_string(),
+				htlc_details: SparkHtlcDetails {
+					payment_hash: "aa".repeat(32),
+					preimage: None,
+					expiry_time: 0,
+					status: SparkHtlcStatus::PreimageShared,
+				},
+				lnurl_pay_info: None,
+				lnurl_withdraw_info: None,
+				lnurl_receive_metadata: None,
+				conversion_info: None,
+			}),
+			conversion_details: None,
+		};
+
+		let btc_spark_pending = Payment {
+			id: "btc-spark".to_string(),
+			payment_type: PaymentType::Send,
+			status: PaymentStatus::Pending,
+			amount: 10_000,
+			fees: 0,
+			timestamp: 2_000,
+			method: PaymentMethod::Spark,
+			details: Some(PaymentDetails::Spark {
+				invoice_details: None,
+				htlc_details: Some(SparkHtlcDetails {
+					payment_hash: "bb".repeat(32),
+					preimage: None,
+					expiry_time: 0,
+					status: SparkHtlcStatus::WaitingForPreimage,
+				}),
+				conversion_info: None,
+			}),
+			conversion_details: None,
+		};
+
+		let token_payment = Payment {
+			id: "token-1".to_string(),
+			payment_type: PaymentType::Receive,
+			status: PaymentStatus::Completed,
+			amount: 1_000_000_000_000_000_000u128, // 10^18 base units (> 2.1e15 sats)
+			fees: 0,
+			timestamp: 3_000,
+			method: PaymentMethod::Token,
+			details: Some(PaymentDetails::Token {
+				metadata: TokenMetadata {
+					identifier: "tok-usdb".to_string(),
+					issuer_public_key: "02".to_string(),
+					name: "USDB".to_string(),
+					ticker: "USDB".to_string(),
+					decimals: 18,
+					max_supply: 0,
+					is_freezable: false,
+				},
+				tx_hash: "txhash-1".to_string(),
+				tx_type: TokenTransactionType::Transfer,
+				invoice_details: None,
+				conversion_info: None,
+			}),
+			conversion_details: None,
+		};
+
+		let child_payment = Payment {
+			id: "child-1".to_string(),
+			payment_type: PaymentType::Send,
+			status: PaymentStatus::Completed,
+			amount: 1_000,
+			fees: 0,
+			timestamp: 4_000,
+			method: PaymentMethod::Spark,
+			details: None,
+			conversion_details: None,
+		};
+
+		for p in [&btc_lightning, &btc_spark_pending, &token_payment, &child_payment] {
+			store.apply_payment_update(p.clone()).await.unwrap();
+		}
+		store
+			.insert_payment_metadata(
+				child_payment.id.clone(),
+				PaymentMetadata {
+					parent_payment_id: Some(btc_lightning.id.clone()),
+					..Default::default()
+				},
+			)
+			.await
+			.unwrap();
+
+		// AssetFilter::Bitcoin excludes token payments AND child payments.
+		let btc_only = store
+			.list_payments(StorageListPaymentsRequest {
+				asset_filter: Some(AssetFilter::Bitcoin),
+				..Default::default()
+			})
+			.await
+			.unwrap();
+		let btc_ids: Vec<&str> = btc_only.iter().map(|p| p.id.as_str()).collect();
+		assert_eq!(btc_ids, vec!["btc-spark", "btc-ln"]);
+
+		// AssetFilter::Token filters by token identifier.
+		let tok_match = store
+			.list_payments(StorageListPaymentsRequest {
+				asset_filter: Some(AssetFilter::Token {
+					token_identifier: Some("tok-usdb".to_string()),
+				}),
+				..Default::default()
+			})
+			.await
+			.unwrap();
+		assert_eq!(tok_match.len(), 1);
+		assert_eq!(tok_match[0].id, "token-1");
+
+		let tok_miss = store
+			.list_payments(StorageListPaymentsRequest {
+				asset_filter: Some(AssetFilter::Token {
+					token_identifier: Some("other-token".to_string()),
+				}),
+				..Default::default()
+			})
+			.await
+			.unwrap();
+		assert!(tok_miss.is_empty());
+
+		// type_filter + status_filter + timestamp range [1000, 3000)
+		let filtered = store
+			.list_payments(StorageListPaymentsRequest {
+				type_filter: Some(vec![PaymentType::Receive]),
+				status_filter: Some(vec![PaymentStatus::Completed]),
+				from_timestamp: Some(1_000),
+				to_timestamp: Some(3_000),
+				..Default::default()
+			})
+			.await
+			.unwrap();
+		assert_eq!(filtered.len(), 1);
+		assert_eq!(filtered[0].id, "btc-ln");
+
+		// payment_details_filter for Spark HTLC status and Token tx_hash/tx_type
+		let details_filtered = store
+			.list_payments(StorageListPaymentsRequest {
+				payment_details_filter: Some(vec![
+					StoragePaymentDetailsFilter::Spark {
+						htlc_status: Some(vec![SparkHtlcStatus::WaitingForPreimage]),
+						conversion_filter: None,
+					},
+					StoragePaymentDetailsFilter::Token {
+						conversion_filter: None,
+						tx_hash: Some("txhash-1".to_string()),
+						tx_type: Some(TokenTransactionType::Transfer),
+					},
+				]),
+				sort_ascending: Some(true),
+				..Default::default()
+			})
+			.await
+			.unwrap();
+		let detail_ids: Vec<&str> = details_filtered.iter().map(|p| p.id.as_str()).collect();
+		assert_eq!(detail_ids, vec!["btc-spark", "token-1"]);
+
+		drop(store);
+		std::fs::remove_dir_all(path).unwrap();
 	}
 }

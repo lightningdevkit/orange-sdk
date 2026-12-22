@@ -19,10 +19,11 @@ use bitcoin_payment_instructions::PaymentMethod;
 use bitcoin_payment_instructions::amount::Amount;
 
 use breez_sdk_spark::{
-	BreezSdk, EventListener, GetInfoRequest, LeafOptimizationConfig, ListPaymentsRequest,
-	PaymentDetails, PaymentRequest, PaymentStatus, PaymentType, PrepareSendPaymentRequest,
-	ReceivePaymentMethod, ReceivePaymentRequest, RegisterLightningAddressRequest, SdkBuilder,
-	SdkError, SdkEvent, SendPaymentMethod, SendPaymentRequest, custom_storage,
+	AssetFilter, BreezSdk, EventListener, GetInfoRequest, LeafOptimizationConfig,
+	ListPaymentsRequest, PaymentDetails, PaymentRequest, PaymentStatus, PaymentType,
+	PrepareSendPaymentRequest, ReceivePaymentMethod, ReceivePaymentRequest,
+	RegisterLightningAddressRequest, SdkBuilder, SdkError, SdkEvent, SendPaymentMethod,
+	SendPaymentRequest, custom_storage,
 };
 
 use graduated_rebalancer::ReceivedLightningPayment;
@@ -160,10 +161,24 @@ impl TrustedWalletInterface for Spark {
 		&self,
 	) -> Pin<Box<dyn Future<Output = Result<Vec<Payment>, TrustedError>> + Send + '_>> {
 		Box::pin(async move {
-			let resp = self.spark_wallet.list_payments(ListPaymentsRequest::default()).await?;
+			let resp = self
+				.spark_wallet
+				.list_payments(ListPaymentsRequest {
+					asset_filter: Some(AssetFilter::Bitcoin),
+					..ListPaymentsRequest::default()
+				})
+				.await?;
 
-			let payments =
-				resp.payments.into_iter().map(|p| p.try_into()).collect::<Result<_, _>>()?;
+			let mut payments = Vec::with_capacity(resp.payments.len());
+			for p in resp.payments.into_iter().filter(is_bitcoin_payment) {
+				let id = p.id.clone();
+				match Payment::try_from(p) {
+					Ok(payment) => payments.push(payment),
+					Err(e) => {
+						log_warn!(self.logger, "Skipping unconvertible Spark payment {id}: {e:?}");
+					},
+				}
+			}
 
 			Ok(payments)
 		})
@@ -275,8 +290,14 @@ impl TrustedWalletInterface for Spark {
 	) -> Pin<Box<dyn Future<Output = Option<ReceivedLightningPayment>> + Send + '_>> {
 		Box::pin(async move {
 			loop {
-				let res =
-					self.spark_wallet.list_payments(ListPaymentsRequest::default()).await.ok()?;
+				let res = self
+					.spark_wallet
+					.list_payments(ListPaymentsRequest {
+						asset_filter: Some(AssetFilter::Bitcoin),
+						..ListPaymentsRequest::default()
+					})
+					.await
+					.ok()?;
 
 				let tx = res.payments.into_iter().find(|p| {
 					if let Some(PaymentDetails::Lightning { htlc_details, .. }) = &p.details {
@@ -291,7 +312,7 @@ impl TrustedWalletInterface for Spark {
 				if tx.status == PaymentStatus::Completed {
 					return Some(ReceivedLightningPayment {
 						id: payment_hash,
-						fee_paid_msat: Some((tx.fees * 1_000) as u64),
+						fee_paid_msat: sats_u128_to_msats_u64(tx.fees).ok(),
 					});
 				}
 
@@ -509,7 +530,7 @@ impl SparkEventHandler {
 								payment_id,
 								payment_hash: PaymentHash(payment_hash),
 								payment_preimage: PaymentPreimage(preimage),
-								fee_paid_msat: Some((payment.fees * 1_000) as u64), // convert to msats
+								fee_paid_msat: Some(sats_u128_to_msats_u64(payment.fees)?),
 							})
 							.await?;
 
@@ -523,37 +544,32 @@ impl SparkEventHandler {
 					},
 				}
 			},
-			PaymentType::Receive => {
-				match payment.details {
-					Some(PaymentDetails::Lightning { htlc_details, .. }) => {
-						let payment_hash: [u8; 32] = FromHex::from_hex(&htlc_details.payment_hash)
-							.map_err(|e| {
-								TrustedError::Other(format!("Invalid payment_hash hex: {e:?}"))
-							})?;
+			PaymentType::Receive => match payment.details {
+				Some(PaymentDetails::Lightning { htlc_details, .. }) => {
+					let payment_hash: [u8; 32] = FromHex::from_hex(&htlc_details.payment_hash)
+						.map_err(|e| {
+							TrustedError::Other(format!("Invalid payment_hash hex: {e:?}"))
+						})?;
 
-						let lsp_fee_msats = if payment.fees == 0 {
-							None
-						} else {
-							Some((payment.fees * 1_000) as u64) // convert to msats
-						};
+					let lsp_fee_msats = if payment.fees == 0 {
+						None
+					} else {
+						Some(sats_u128_to_msats_u64(payment.fees)?)
+					};
 
-						self.event_queue
-							.add_event(Event::PaymentReceived {
-								payment_id: PaymentId::Trusted(id),
-								payment_hash: PaymentHash(payment_hash),
-								amount_msat: (payment.amount * 1_000) as u64, // convert to msats
-								custom_records: vec![],
-								lsp_fee_msats,
-							})
-							.await?;
-					},
-					_ => {
-						log_debug!(
-							self.logger,
-							"Unsupported payment details for Receive: {payment:?}"
-						);
-					},
-				}
+					self.event_queue
+						.add_event(Event::PaymentReceived {
+							payment_id: PaymentId::Trusted(id),
+							payment_hash: PaymentHash(payment_hash),
+							amount_msat: sats_u128_to_msats_u64(payment.amount)?,
+							custom_records: vec![],
+							lsp_fee_msats,
+						})
+						.await?;
+				},
+				_ => {
+					log_debug!(self.logger, "Unsupported payment details for Receive: {payment:?}");
+				},
 			},
 		}
 
@@ -649,20 +665,112 @@ impl From<SdkError> for TrustedError {
 	}
 }
 
+fn is_bitcoin_payment(payment: &breez_sdk_spark::Payment) -> bool {
+	payment.method != breez_sdk_spark::PaymentMethod::Token
+		&& !matches!(payment.details, Some(PaymentDetails::Token { .. }))
+}
+
+fn sats_u128_to_msats_u64(sats: u128) -> Result<u64, TrustedError> {
+	let sats_u64 = u64::try_from(sats).map_err(|_| TrustedError::AmountError)?;
+	sats_u64.checked_mul(1_000).ok_or(TrustedError::AmountError)
+}
+
 impl TryFrom<breez_sdk_spark::Payment> for Payment {
 	type Error = TrustedError;
 
 	fn try_from(value: breez_sdk_spark::Payment) -> Result<Self, Self::Error> {
+		if !is_bitcoin_payment(&value) {
+			return Err(TrustedError::UnsupportedOperation(
+				"Non-Bitcoin Spark payment cannot be converted to a BTC payment".to_owned(),
+			));
+		}
+
 		let id = parse_payment_id(&value.id)?;
+		let amount_sats = u64::try_from(value.amount).map_err(|_| TrustedError::AmountError)?;
+		let fee_sats = u64::try_from(value.fees).map_err(|_| TrustedError::AmountError)?;
 
 		Ok(Payment {
 			id,
-			amount: Amount::from_sats(value.amount as u64)
-				.map_err(|_| TrustedError::AmountError)?,
-			fee: Amount::from_sats(value.fees as u64).map_err(|_| TrustedError::AmountError)?,
+			amount: Amount::from_sats(amount_sats).map_err(|_| TrustedError::AmountError)?,
+			fee: Amount::from_sats(fee_sats).map_err(|_| TrustedError::AmountError)?,
 			status: value.status.into(),
 			outbound: value.payment_type == PaymentType::Send,
 			time_since_epoch: Duration::from_secs(value.timestamp),
 		})
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use breez_sdk_spark::{
+		PaymentMethod as SparkPaymentMethod, TokenMetadata, TokenTransactionType,
+	};
+
+	fn sample_payment(
+		method: SparkPaymentMethod, amount: u128, fees: u128, details: Option<PaymentDetails>,
+	) -> breez_sdk_spark::Payment {
+		breez_sdk_spark::Payment {
+			id: Uuid::now_v7().to_string(),
+			payment_type: PaymentType::Receive,
+			status: PaymentStatus::Completed,
+			amount,
+			fees,
+			timestamp: 1_700_000_000,
+			method,
+			details,
+			conversion_details: None,
+		}
+	}
+
+	#[test]
+	fn try_from_spark_payment_rejects_token_and_overflow_amounts() {
+		// Valid Bitcoin payment converts cleanly.
+		let btc = sample_payment(SparkPaymentMethod::Lightning, 50_000, 10, None);
+		assert!(is_bitcoin_payment(&btc));
+		let converted = Payment::try_from(btc).unwrap();
+		assert_eq!(converted.amount, Amount::from_sats(50_000).unwrap());
+		assert_eq!(converted.fee, Amount::from_sats(10).unwrap());
+
+		// Small Spark Token transfer (<= 2.1e15) must NOT spoof a BTC receipt.
+		let small_token = sample_payment(
+			SparkPaymentMethod::Token,
+			1_000,
+			0,
+			Some(PaymentDetails::Token {
+				metadata: TokenMetadata {
+					identifier: "tok-1".to_string(),
+					issuer_public_key: "02".to_string(),
+					name: "Token".to_string(),
+					ticker: "TOK".to_string(),
+					decimals: 6,
+					max_supply: 0,
+					is_freezable: false,
+				},
+				tx_hash: "hash".to_string(),
+				tx_type: TokenTransactionType::Transfer,
+				invoice_details: None,
+				conversion_info: None,
+			}),
+		);
+		assert!(!is_bitcoin_payment(&small_token));
+		assert!(matches!(
+			Payment::try_from(small_token),
+			Err(TrustedError::UnsupportedOperation(_))
+		));
+
+		// Oversized Spark Token transfer (10^18 base units) must be filtered out and rejected.
+		let large_token =
+			sample_payment(SparkPaymentMethod::Token, 1_000_000_000_000_000_000, 0, None);
+		assert!(!is_bitcoin_payment(&large_token));
+		assert!(matches!(
+			Payment::try_from(large_token),
+			Err(TrustedError::UnsupportedOperation(_))
+		));
+
+		// u128 > u64::MAX must fail with AmountError instead of wrapping via `as u64`.
+		let wrapped_btc =
+			sample_payment(SparkPaymentMethod::Spark, u128::from(u64::MAX) + 100, 0, None);
+		assert!(matches!(Payment::try_from(wrapped_btc), Err(TrustedError::AmountError)));
 	}
 }
