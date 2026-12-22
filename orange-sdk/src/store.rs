@@ -280,6 +280,10 @@ pub(crate) enum TxType {
 		failed: bool,
 		/// Set once the single combined terminal event has been surfaced.
 		finalized: bool,
+		/// Set once the trusted leg has failed.
+		trusted_failed: Option<bool>,
+		/// Set once the lightning leg has failed.
+		lightning_failed: Option<bool>,
 	},
 }
 
@@ -287,16 +291,19 @@ pub(crate) enum TxType {
 /// [`TxMetadataStore::record_mpp_leg`] to the caller that should surface the single combined event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MppOutcome {
-	/// Both legs succeeded.
+	/// At least one leg succeeded (normally both; `partial_failure` is `true` if one leg failed
+	/// while the other settled and revealed the preimage).
 	Succeeded {
 		/// The BOLT 11 payment hash.
 		payment_hash: [u8; 32],
 		/// The shared payment preimage.
 		preimage: [u8; 32],
-		/// The combined fee, in msats, across both legs.
+		/// The combined fee, in msats, across the succeeded leg(s).
 		fee_msat: u64,
+		/// Set when one leg failed while the sibling leg still settled.
+		partial_failure: bool,
 	},
-	/// At least one leg failed.
+	/// Both legs failed.
 	Failed {
 		/// The BOLT 11 payment hash.
 		payment_hash: [u8; 32],
@@ -316,6 +323,7 @@ pub(crate) enum MppLegKind {
 #[derive(Debug, Clone, Copy)]
 struct MppLeg {
 	status: TxStatus,
+	amount_msat: u64,
 	fee_msat: u64,
 }
 
@@ -332,20 +340,22 @@ pub(crate) struct MppMerge {
 	lightning: Option<MppLeg>,
 	payment_type: Option<PaymentType>,
 	time: Option<Duration>,
+	persisted_finalized: bool,
 }
 
 impl MppMerge {
 	/// Folds the `leg` of the multi-path payment into the merge.
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn accumulate(
-		&mut self, leg: MppLegKind, total_amount_msat: u64, fee_msat: u64, status: TxStatus,
-		ty: PaymentType, time: Duration,
+		&mut self, leg: MppLegKind, total_amount_msat: u64, leg_amount_msat: u64, fee_msat: u64,
+		status: TxStatus, ty: PaymentType, time: Duration,
 	) {
 		self.total_amount_msat = total_amount_msat;
 		let slot = match leg {
 			MppLegKind::Trusted => &mut self.trusted,
 			MppLegKind::Lightning => &mut self.lightning,
 		};
-		*slot = Some(MppLeg { status, fee_msat });
+		*slot = Some(MppLeg { status, amount_msat: leg_amount_msat, fee_msat });
 		// Prefer a payment type that carries the preimage (the lightning leg) for the
 		// combined transaction.
 		let ty_has_preimage = matches!(
@@ -359,33 +369,112 @@ impl MppMerge {
 		self.time = Some(self.time.map_or(time, |t| t.min(time)));
 	}
 
-	/// The combined status of the payment: failed if either leg failed, completed only once both
-	/// legs have completed, and otherwise still pending.
+	/// Applies persisted surface-entry metadata as a fallback when one of the two backend
+	/// transaction records is absent (for example, a Cashu leg that failed before a transaction
+	/// record was persisted).
+	pub(crate) fn apply_persisted_state(
+		&mut self, finalized: bool, trusted_failed: Option<bool>, lightning_failed: Option<bool>,
+		trusted_fee_msat: Option<u64>, lightning_fee_msat: Option<u64>, preimage: Option<[u8; 32]>,
+	) {
+		self.persisted_finalized = finalized;
+		if self.trusted.is_none() {
+			if trusted_failed == Some(true) || (finalized && trusted_fee_msat.is_none()) {
+				self.trusted =
+					Some(MppLeg { status: TxStatus::Failed, amount_msat: 0, fee_msat: 0 });
+			} else if let Some(fee) = trusted_fee_msat {
+				let inferred_amount = self
+					.lightning
+					.map(|l| self.total_amount_msat.saturating_sub(l.amount_msat))
+					.unwrap_or(self.total_amount_msat);
+				self.trusted = Some(MppLeg {
+					status: TxStatus::Completed,
+					amount_msat: inferred_amount,
+					fee_msat: fee,
+				});
+			}
+		}
+		if self.lightning.is_none() {
+			if lightning_failed == Some(true) || (finalized && lightning_fee_msat.is_none()) {
+				self.lightning =
+					Some(MppLeg { status: TxStatus::Failed, amount_msat: 0, fee_msat: 0 });
+			} else if let Some(fee) = lightning_fee_msat {
+				let inferred_amount = self
+					.trusted
+					.map(|t| self.total_amount_msat.saturating_sub(t.amount_msat))
+					.unwrap_or(self.total_amount_msat);
+				self.lightning = Some(MppLeg {
+					status: TxStatus::Completed,
+					amount_msat: inferred_amount,
+					fee_msat: fee,
+				});
+			}
+		}
+		if let Some(pre) = preimage {
+			let needs_preimage = matches!(
+				self.payment_type,
+				None | Some(PaymentType::OutgoingLightningBolt11 { payment_preimage: None })
+			);
+			if needs_preimage {
+				self.payment_type = Some(PaymentType::OutgoingLightningBolt11 {
+					payment_preimage: Some(PaymentPreimage(pre)),
+				});
+			}
+		}
+	}
+
+	/// The combined status of the payment: pending while either leg is still pending, completed
+	/// once no leg is pending and both legs are known with at least one completed (funds settled),
+	/// and failed once both legs failed (or finalized without any completed leg).
 	pub(crate) fn status(&self) -> TxStatus {
 		let leg_status = |leg: Option<MppLeg>| leg.map(|l| l.status);
-		if [self.trusted, self.lightning].iter().any(|l| leg_status(*l) == Some(TxStatus::Failed)) {
-			TxStatus::Failed
-		} else if leg_status(self.trusted) == Some(TxStatus::Completed)
-			&& leg_status(self.lightning) == Some(TxStatus::Completed)
+		let trusted = leg_status(self.trusted);
+		let lightning = leg_status(self.lightning);
+		if trusted == Some(TxStatus::Pending) || lightning == Some(TxStatus::Pending) {
+			TxStatus::Pending
+		} else if trusted == Some(TxStatus::Completed) || lightning == Some(TxStatus::Completed) {
+			if (trusted.is_some() && lightning.is_some()) || self.persisted_finalized {
+				TxStatus::Completed
+			} else {
+				TxStatus::Pending
+			}
+		} else if (trusted == Some(TxStatus::Failed) && lightning == Some(TxStatus::Failed))
+			|| (self.persisted_finalized
+				&& (trusted == Some(TxStatus::Failed) || lightning == Some(TxStatus::Failed)))
 		{
-			TxStatus::Completed
+			TxStatus::Failed
 		} else {
 			TxStatus::Pending
 		}
 	}
 
-	/// Builds the single combined transaction surfaced under `surface_id`, summing both legs' fees.
+	/// Builds the single combined transaction surfaced under `surface_id`, counting only completed
+	/// legs' amounts and fees when settled so a half-failed payment reflects the actual outflow.
 	pub(crate) fn into_transaction(self, surface_id: PaymentId) -> Transaction {
 		let status = self.status();
-		let fee_msat = self
-			.trusted
-			.map_or(0, |l| l.fee_msat)
-			.saturating_add(self.lightning.map_or(0, |l| l.fee_msat));
+		let (amount_msat, fee_msat) = if status == TxStatus::Completed {
+			match (self.trusted, self.lightning) {
+				(Some(t), Some(l))
+					if t.status == TxStatus::Completed && l.status == TxStatus::Completed =>
+				{
+					(self.total_amount_msat, t.fee_msat.saturating_add(l.fee_msat))
+				},
+				(Some(t), _) if t.status == TxStatus::Completed => (t.amount_msat, t.fee_msat),
+				(_, Some(l)) if l.status == TxStatus::Completed => (l.amount_msat, l.fee_msat),
+				_ => (self.total_amount_msat, 0),
+			}
+		} else {
+			let fee = [self.trusted, self.lightning]
+				.into_iter()
+				.flatten()
+				.filter(|l| l.status != TxStatus::Failed)
+				.fold(0u64, |acc, l| acc.saturating_add(l.fee_msat));
+			(self.total_amount_msat, fee)
+		};
 		Transaction {
 			id: surface_id,
 			status,
 			outbound: true,
-			amount: Some(Amount::from_milli_sats(self.total_amount_msat).expect("valid amount")),
+			amount: Some(Amount::from_milli_sats(amount_msat).expect("valid amount")),
 			fee: Some(Amount::from_milli_sats(fee_msat).expect("valid amount")),
 			payment_type: self
 				.payment_type
@@ -429,6 +518,8 @@ impl_writeable_tlv_based_enum!(TxType,
 		(12, trusted_fee_msat, option),
 		(14, lightning_fee_msat, option),
 		(16, preimage, option),
+		(17, trusted_failed, option),
+		(19, lightning_failed, option),
 	},
 );
 
@@ -641,10 +732,11 @@ impl TxMetadataStore {
 	/// shared entry surfaced to the user. `leg_id` is the leg's own payment id and `success` is
 	/// `Some((fee_msat, preimage))` if it succeeded or `None` if it failed.
 	///
-	/// Returns `Some` exactly once — for the call that completes the payment (both legs succeeded,
-	/// or the first leg failed) — with the combined [`MppOutcome`] the caller should surface as a
-	/// single event. Returns `None` while still waiting on the other leg, after the combined event
-	/// has already been produced, or if `leg_id` is not a multi-path payment leg.
+	/// Returns `Some` exactly once — once both legs have reported a terminal outcome — with the
+	/// combined [`MppOutcome`] the caller should surface as a single event. Waiting for both legs
+	/// prevents finalizing as failed while a sibling leg is still in flight and could still settle.
+	/// Returns `None` while still waiting on the other leg, after the combined event has already
+	/// been produced, or if `leg_id` is not a multi-path payment leg.
 	///
 	/// All accumulated state is persisted, so the combined event is emitted exactly once even across
 	/// restarts and races between the two legs completing.
@@ -674,11 +766,14 @@ impl TxMetadataStore {
 				};
 				let TxType::MppPayment {
 					lightning_leg,
+					ty,
 					trusted_fee_msat,
 					lightning_fee_msat,
 					preimage,
 					failed,
 					finalized,
+					trusted_failed,
+					lightning_failed,
 					..
 				} = &mut metadata.ty
 				else {
@@ -692,29 +787,51 @@ impl TxMetadataStore {
 					Some((fee_msat, leg_preimage)) => {
 						if is_trusted_leg {
 							*trusted_fee_msat = Some(fee_msat);
+							*trusted_failed = None;
 						} else {
 							*lightning_fee_msat = Some(fee_msat);
+							*lightning_failed = None;
 						}
-						*preimage = Some(leg_preimage);
+						if leg_preimage != [0u8; 32] || preimage.is_none() {
+							*preimage = Some(leg_preimage);
+							if let PaymentType::OutgoingLightningBolt11 { payment_preimage } = ty {
+								*payment_preimage = Some(PaymentPreimage(leg_preimage));
+							}
+						}
 					},
-					None => *failed = true,
+					None => {
+						*failed = true;
+						if is_trusted_leg {
+							*trusted_failed = Some(true);
+						} else {
+							*lightning_failed = Some(true);
+						}
+					},
 				}
 
-				let payment_hash = *lightning_leg;
-				if *failed {
-					*finalized = true;
-					Some(MppOutcome::Failed { payment_hash })
-				} else if let (Some(trusted_fee), Some(lightning_fee)) =
-					(*trusted_fee_msat, *lightning_fee_msat)
-				{
-					*finalized = true;
-					Some(MppOutcome::Succeeded {
-						payment_hash,
-						preimage: preimage.expect("set whenever a leg succeeds"),
-						fee_msat: trusted_fee.saturating_add(lightning_fee),
-					})
-				} else {
+				let trusted_done = trusted_fee_msat.is_some() || *trusted_failed == Some(true);
+				let lightning_done =
+					lightning_fee_msat.is_some() || *lightning_failed == Some(true);
+
+				if !trusted_done || !lightning_done {
 					None
+				} else {
+					*finalized = true;
+					let payment_hash = *lightning_leg;
+					if trusted_fee_msat.is_none() && lightning_fee_msat.is_none() {
+						Some(MppOutcome::Failed { payment_hash })
+					} else {
+						let partial_failure =
+							*trusted_failed == Some(true) || *lightning_failed == Some(true);
+						Some(MppOutcome::Succeeded {
+							payment_hash,
+							preimage: preimage.expect("set whenever a leg succeeds"),
+							fee_msat: trusted_fee_msat
+								.unwrap_or(0)
+								.saturating_add(lightning_fee_msat.unwrap_or(0)),
+							partial_failure,
+						})
+					}
 				}
 			};
 
@@ -874,6 +991,8 @@ mod tests {
 				preimage: None,
 				failed: false,
 				finalized: false,
+				trusted_failed: None,
+				lightning_failed: None,
 			},
 			time: Duration::from_secs(1),
 		}
@@ -904,6 +1023,7 @@ mod tests {
 					payment_hash: LIGHTNING_LEG,
 					preimage: [1u8; 32],
 					fee_msat: 3_000,
+					partial_failure: false,
 				}
 			))
 		);
@@ -965,15 +1085,14 @@ mod tests {
 		let tx_metadata = TxMetadataStore::new(store).await;
 		insert_legs(&tx_metadata).await;
 
-		// A failed leg fails the whole payment immediately, exactly once.
+		// A single failed leg waits for the sibling leg before finalizing.
+		assert_eq!(tx_metadata.record_mpp_leg(surface_id(), None).await, None);
+		// Once both legs fail, the combined failure is surfaced exactly once.
 		assert_eq!(
-			tx_metadata.record_mpp_leg(surface_id(), None).await,
+			tx_metadata.record_mpp_leg(lightning_id(), None).await,
 			Some((surface_id(), MppOutcome::Failed { payment_hash: LIGHTNING_LEG }))
 		);
-		assert_eq!(
-			tx_metadata.record_mpp_leg(lightning_id(), Some((2_000, [1u8; 32]))).await,
-			None
-		);
+		assert_eq!(tx_metadata.record_mpp_leg(lightning_id(), None).await, None);
 
 		// Unknown ids and non-MPP payments are never treated as MPP legs.
 		assert_eq!(tx_metadata.record_mpp_leg(PaymentId::Trusted([5u8; 32]), None).await, None);
@@ -990,6 +1109,124 @@ mod tests {
 			)
 			.await;
 		assert_eq!(tx_metadata.record_mpp_leg(plain, Some((1, [0u8; 32]))).await, None);
+	}
+
+	#[tokio::test]
+	async fn record_mpp_leg_does_not_drop_settled_ln_leg_after_trusted_failure() {
+		let (_path, store) = temp_sqlite_store();
+		let tx_metadata = TxMetadataStore::new(store).await;
+		insert_legs(&tx_metadata).await;
+
+		// Trusted leg fails while LN leg is still in flight: do not finalize yet.
+		assert_eq!(tx_metadata.record_mpp_leg(surface_id(), None).await, None);
+
+		// Recipient claims the LN leg and reveals the preimage: must surface as succeeded, not dropped.
+		assert_eq!(
+			tx_metadata.record_mpp_leg(lightning_id(), Some((2_000, [1u8; 32]))).await,
+			Some((
+				surface_id(),
+				MppOutcome::Succeeded {
+					payment_hash: LIGHTNING_LEG,
+					preimage: [1u8; 32],
+					fee_msat: 2_000,
+					partial_failure: true,
+				}
+			))
+		);
+
+		// Subsequent duplicate events are suppressed once finalized.
+		assert_eq!(
+			tx_metadata.record_mpp_leg(lightning_id(), Some((2_000, [1u8; 32]))).await,
+			None
+		);
+	}
+
+	#[test]
+	fn mpp_merge_status_waits_for_pending_leg_and_preserves_settled_leg() {
+		let ty = PaymentType::OutgoingLightningBolt11 { payment_preimage: None };
+		let t = Duration::from_secs(10);
+
+		let mut merge = MppMerge::default();
+		merge.accumulate(MppLegKind::Trusted, 100_000, 40_000, 100, TxStatus::Failed, ty, t);
+		merge.accumulate(MppLegKind::Lightning, 100_000, 60_000, 500, TxStatus::Pending, ty, t);
+		assert_eq!(merge.status(), TxStatus::Pending);
+
+		// Once the lightning leg settles, the combined status is Completed and reports only the
+		// settled leg's amount and fee (not the failed trusted leg).
+		merge.accumulate(MppLegKind::Lightning, 100_000, 60_000, 500, TxStatus::Completed, ty, t);
+		assert_eq!(merge.status(), TxStatus::Completed);
+		let tx = merge.into_transaction(surface_id());
+		assert_eq!(tx.status, TxStatus::Completed);
+		assert_eq!(tx.amount, Some(Amount::from_milli_sats(60_000).unwrap()));
+		assert_eq!(tx.fee, Some(Amount::from_milli_sats(500).unwrap()));
+
+		// Missing failed trusted record falls back to persisted flags instead of sticking Pending.
+		let mut missing_trusted = MppMerge::default();
+		missing_trusted.accumulate(
+			MppLegKind::Lightning,
+			100_000,
+			60_000,
+			500,
+			TxStatus::Completed,
+			ty,
+			t,
+		);
+		missing_trusted.apply_persisted_state(
+			true,
+			Some(true),
+			None,
+			None,
+			Some(500),
+			Some([2u8; 32]),
+		);
+		let tx = missing_trusted.into_transaction(surface_id());
+		assert_eq!(tx.status, TxStatus::Completed);
+		assert_eq!(tx.amount, Some(Amount::from_milli_sats(60_000).unwrap()));
+		assert_eq!(tx.fee, Some(Amount::from_milli_sats(500).unwrap()));
+
+		// Only when both legs fail is the combined status Failed.
+		let mut both_failed = MppMerge::default();
+		both_failed.accumulate(MppLegKind::Trusted, 100_000, 40_000, 0, TxStatus::Failed, ty, t);
+		both_failed.accumulate(MppLegKind::Lightning, 100_000, 60_000, 0, TxStatus::Failed, ty, t);
+		assert_eq!(both_failed.status(), TxStatus::Failed);
+	}
+
+	#[tokio::test]
+	async fn record_mpp_leg_zero_preimage_does_not_overwrite_real_preimage_and_tlv_tags_are_odd() {
+		let (_path, store) = temp_sqlite_store();
+		let tx_metadata = TxMetadataStore::new(store).await;
+		insert_legs(&tx_metadata).await;
+
+		// Lightning leg settles with real preimage; trusted leg later reconciles with [0; 32].
+		assert_eq!(
+			tx_metadata.record_mpp_leg(lightning_id(), Some((2_000, [0x42u8; 32]))).await,
+			None
+		);
+		assert_eq!(
+			tx_metadata.record_mpp_leg(surface_id(), Some((500, [0u8; 32]))).await,
+			Some((
+				surface_id(),
+				MppOutcome::Succeeded {
+					payment_hash: LIGHTNING_LEG,
+					preimage: [0x42u8; 32],
+					fee_msat: 2_500,
+					partial_failure: false,
+				}
+			))
+		);
+
+		// Verify odd TLV tags (17, 19) decode cleanly when optional failure flags are set.
+		let mut failed_meta = mpp_metadata();
+		if let TxType::MppPayment { failed, trusted_failed, lightning_failed, .. } =
+			&mut failed_meta.ty
+		{
+			*failed = true;
+			*trusted_failed = Some(true);
+			*lightning_failed = Some(true);
+		}
+		let encoded = failed_meta.encode();
+		let decoded = TxMetadata::read(&mut &encoded[..]).expect("round-trip decode");
+		assert_eq!(decoded.ty, failed_meta.ty);
 	}
 
 	#[test]

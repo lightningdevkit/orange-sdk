@@ -4,7 +4,9 @@ use crate::EventQueue;
 use crate::bitcoin::hashes::Hash;
 use crate::runtime::Runtime;
 use crate::store::{PaymentId, TxMetadataStore, TxStatus};
-use crate::trusted_wallet::{Payment, TrustedError, TrustedWalletInterface};
+use crate::trusted_wallet::{
+	Payment, PreparedPartialPayment, TrustedError, TrustedWalletInterface,
+};
 use bitcoin_payment_instructions::PaymentMethod;
 use bitcoin_payment_instructions::amount::Amount;
 use corepc_node::client::bitcoin::Network;
@@ -458,6 +460,22 @@ impl TrustedWalletInterface for DummyTrustedWallet {
 	fn supports_partial_payments(&self) -> bool {
 		// The dummy wallet is backed by an LDK node, which supports underpaying MPP HTLCs.
 		true
+	}
+
+	fn max_partial_payment_amount(
+		&self, _invoice: Bolt11Invoice, max_amount: Amount,
+	) -> Pin<Box<dyn Future<Output = Result<Amount, TrustedError>> + Send + '_>> {
+		Box::pin(async move { Ok(max_amount) })
+	}
+
+	fn prepare_pay_partial(
+		&self, invoice: Bolt11Invoice, partial_amount: Amount,
+	) -> Pin<Box<dyn Future<Output = Result<PreparedPartialPayment, TrustedError>> + Send + '_>>
+	{
+		Box::pin(async move {
+			let id = self.pay_partial(invoice, partial_amount).await?;
+			Ok(PreparedPartialPayment::already_dispatched(id))
+		})
 	}
 
 	fn pay_partial(
