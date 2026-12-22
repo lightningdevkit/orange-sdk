@@ -46,6 +46,7 @@ const KEYSET_U32_MAPPING_KEY: &str = "keyset_u32_mapping";
 const SAGAS_KEY: &str = "sagas";
 const PROOF_RESERVATIONS_KEY: &str = "proof_reservations";
 const HAS_RECOVERED_KEY: &str = "has_recovered";
+const MPP_MELT_QUOTES_KEY: &str = "mpp_melt_quotes";
 
 #[derive(serde::Deserialize, serde::Serialize)]
 struct ProofsBlob {
@@ -1491,6 +1492,34 @@ pub(super) async fn write_has_recovered(
 	let data = vec![if has_recovered { 1 } else { 0 }];
 
 	KVStore::write(store.as_ref(), CASHU_PRIMARY_KEY, "", HAS_RECOVERED_KEY, data)
+		.await
+		.map_err(TrustedError::IOError)
+}
+
+pub(super) async fn read_mpp_quote_ids(
+	store: &Arc<dyn DynStore>,
+) -> Result<HashSet<String>, TrustedError> {
+	match KVStore::read(store.as_ref(), CASHU_PRIMARY_KEY, "", MPP_MELT_QUOTES_KEY).await {
+		Ok(data) => {
+			if data.is_empty() {
+				return Ok(HashSet::new());
+			}
+			serde_json::from_slice(&data).map_err(|e| {
+				TrustedError::Other(format!("Failed to deserialize MPP melt quote IDs: {e}"))
+			})
+		},
+		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(HashSet::new()),
+		Err(e) => Err(TrustedError::IOError(e)),
+	}
+}
+
+pub(super) async fn write_mpp_quote_ids(
+	store: &Arc<dyn DynStore>, ids: &HashSet<String>,
+) -> Result<(), TrustedError> {
+	let data = serde_json::to_vec(ids)
+		.map_err(|e| TrustedError::Other(format!("Failed to serialize MPP melt quote IDs: {e}")))?;
+
+	KVStore::write(store.as_ref(), CASHU_PRIMARY_KEY, "", MPP_MELT_QUOTES_KEY, data)
 		.await
 		.map_err(TrustedError::IOError)
 }

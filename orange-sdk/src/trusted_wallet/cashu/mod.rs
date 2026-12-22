@@ -11,6 +11,7 @@ use crate::dyn_store::DynStore;
 use ldk_node::bitcoin::hashes::sha256::Hash as Sha256;
 use ldk_node::bitcoin::hashes::{Hash, HashEngine};
 use ldk_node::bitcoin::hex::FromHex;
+use ldk_node::lightning::offers::offer::{Amount as OfferAmount, Offer};
 use ldk_node::lightning::util::logger::Logger as _;
 use ldk_node::lightning::{log_error, log_info, log_warn};
 use ldk_node::lightning_invoice::Bolt11Invoice;
@@ -20,30 +21,31 @@ use bitcoin_payment_instructions::PaymentMethod;
 use bitcoin_payment_instructions::amount::Amount;
 
 use cdk::amount::SplitTarget;
-use cdk::nuts::MeltOptions;
 use cdk::nuts::nut00::PaymentMethod as CdkPaymentMethod;
 use cdk::nuts::nut23::Amountless;
-use cdk::nuts::{CurrencyUnit, MeltQuoteState, Proof};
-use cdk::wallet::MintQuote;
-use cdk::wallet::Wallet;
+use cdk::nuts::{CurrencyUnit, MeltOptions, MeltQuoteState, Proof};
 use cdk::wallet::types::{Transaction, TransactionDirection, TransactionStatus};
+use cdk::wallet::{MeltQuote, MintQuote, Wallet};
 use cdk::{Amount as CdkAmount, StreamExt};
 
 use graduated_rebalancer::ReceivedLightningPayment;
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex as TokioMutex, mpsc, watch};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// Cashu KV store implementation
 pub mod cashu_store;
 
-use cashu_store::{CashuKvDatabase, read_has_recovered, write_has_recovered};
+use cashu_store::{
+	CashuKvDatabase, read_has_recovered, read_mpp_quote_ids, write_has_recovered,
+	write_mpp_quote_ids,
+};
 
 /// Configuration for the Cashu wallet
 #[derive(Debug, Clone)]
@@ -71,6 +73,9 @@ pub struct Cashu {
 	event_queue: Arc<EventQueue>,
 	tx_metadata: TxMetadataStore,
 	runtime: Arc<Runtime>,
+	store: Arc<dyn DynStore>,
+	mpp_quote_ids: Arc<RwLock<HashSet<String>>>,
+	mpp_quote_persist_lock: Arc<TokioMutex<()>>,
 	npubcash_url: Option<String>,
 	npub: Option<String>,
 }
@@ -189,12 +194,9 @@ impl TrustedWalletInterface for Cashu {
 		&self, method: PaymentMethod, amount: Amount,
 	) -> Pin<Box<dyn Future<Output = Result<Amount, TrustedError>> + Send + '_>> {
 		Box::pin(async move {
-			let melt_options = Some(MeltOptions::Amountless {
-				amountless: Amountless { amount_msat: amount.milli_sats().into() },
-			});
-
 			match method {
 				PaymentMethod::LightningBolt11(invoice) => {
+					let melt_options = bolt11_melt_options(&invoice, amount)?;
 					let quote = self
 						.cashu_wallet
 						.melt_quote(
@@ -217,6 +219,7 @@ impl TrustedWalletInterface for Cashu {
 					Ok(quote_fee.saturating_add(input_fee))
 				},
 				PaymentMethod::LightningBolt12(offer) => {
+					let melt_options = bolt12_melt_options(&offer, amount)?;
 					let quote = self
 						.cashu_wallet
 						.melt_quote(CdkPaymentMethod::BOLT12, offer.to_string(), melt_options, None)
@@ -244,44 +247,56 @@ impl TrustedWalletInterface for Cashu {
 		&self, method: PaymentMethod, amount: Amount,
 	) -> Pin<Box<dyn Future<Output = Result<[u8; 32], TrustedError>> + Send + '_>> {
 		Box::pin(async move {
-			let melt_options = Some(MeltOptions::Amountless {
-				amountless: Amountless { amount_msat: amount.milli_sats().into() },
-			});
-
 			let mut payment_hash: Option<PaymentHash> = None;
 
 			let quote = match method {
 				PaymentMethod::LightningBolt11(invoice) => {
 					payment_hash = Some(invoice.payment_hash());
+					let invoice_str = invoice.to_string();
+					let melt_options = bolt11_melt_options(&invoice, amount)?;
+					let expected_amount = amount_to_cdk_quote_amount(amount, &self.unit)?;
 
-					// if we have an active quote for this invoice, use it
-					// otherwise create a new one
-					// this is to avoid creating multiple quotes for the same invoice and can cause database errors
-					// this typically happens when we estimate the fee first and then pay
+					// Reuse an active Unpaid non-MPP quote for this exact invoice and amount
+					// (e.g. from `estimate_fee`), skipping Pending, reserved, mismatched-amount,
+					// and partial MPP quotes.
 					let quotes = self.cashu_wallet.get_active_melt_quotes().await.map_err(|e| {
 						TrustedError::WalletOperationFailed(format!(
 							"Failed to get active melt quotes: {e}"
 						))
 					})?;
-					let active_quote =
-						quotes.into_iter().find(|q| q.request == invoice.to_string());
+					let active_quote = {
+						let mpp_ids = self.mpp_quote_ids.read().unwrap();
+						select_reusable_melt_quote(
+							quotes,
+							&invoice_str,
+							expected_amount,
+							&self.unit,
+							&mpp_ids,
+						)
+					};
 
 					match active_quote {
 						Some(q) => q,
-						None => self
-							.cashu_wallet
-							.melt_quote(
-								CdkPaymentMethod::BOLT11,
-								invoice.to_string(),
-								melt_options,
-								None,
-							)
-							.await
-							.map_err(|e| {
-								TrustedError::WalletOperationFailed(format!(
-									"Failed to create melt quote: {e}"
-								))
-							})?,
+						None => {
+							let q = self
+								.cashu_wallet
+								.melt_quote(
+									CdkPaymentMethod::BOLT11,
+									invoice_str,
+									melt_options,
+									None,
+								)
+								.await
+								.map_err(|e| {
+									TrustedError::WalletOperationFailed(format!(
+										"Failed to create melt quote: {e}"
+									))
+								})?;
+							if q.amount != expected_amount {
+								return Err(TrustedError::AmountError);
+							}
+							q
+						},
 					}
 				},
 				PaymentMethod::LightningBolt12(offer) => {
@@ -291,16 +306,22 @@ impl TrustedWalletInterface for Cashu {
 						));
 					}
 
-					// todo probably should check for existing active quote here as well
+					let melt_options = bolt12_melt_options(&offer, amount)?;
+					let expected_amount = amount_to_cdk_quote_amount(amount, &self.unit)?;
 
-					self.cashu_wallet
+					let q = self
+						.cashu_wallet
 						.melt_quote(CdkPaymentMethod::BOLT12, offer.to_string(), melt_options, None)
 						.await
 						.map_err(|e| {
 							TrustedError::WalletOperationFailed(format!(
 								"Failed to create melt quote: {e}"
 							))
-						})?
+						})?;
+					if q.amount != expected_amount {
+						return Err(TrustedError::AmountError);
+					}
+					q
 				},
 				PaymentMethod::OnChain(_) => {
 					return Err(TrustedError::UnsupportedOperation(
@@ -349,6 +370,7 @@ impl TrustedWalletInterface for Cashu {
 						"Failed to create MPP melt quote: {e}"
 					))
 				})?;
+			self.record_mpp_quote_id(&quote.id).await;
 
 			let payment_id = Self::id_to_32_byte_array(&quote.id);
 			self.spawn_melt(quote.id.clone(), payment_id, payment_hash);
@@ -587,6 +609,7 @@ impl Cashu {
 		if !has_recovered {
 			let w = Arc::clone(&cashu_wallet);
 			let l = Arc::clone(&logger);
+			let s = Arc::clone(&store);
 			runtime.spawn_background_task(async move {
 				match w.restore().await {
 					Err(e) => {
@@ -596,12 +619,37 @@ impl Cashu {
 						if restored.unspent > cdk::Amount::ZERO {
 							log_info!(l, "Restored cashu mint: {}: {:#?}", w.mint_url, restored);
 						}
-						if let Err(e) = write_has_recovered(&store, true).await {
+						if let Err(e) = write_has_recovered(&s, true).await {
 							log_error!(l, "Failed to write has_recovered flag: {e:?}");
 						}
 					},
 				}
 			});
+		}
+
+		// Load tracked MPP melt quote IDs and prune any that are no longer active. Treat a
+		// corrupt defense-in-depth index as empty rather than blocking wallet startup.
+		let mut mpp_quote_ids = match read_mpp_quote_ids(&store).await {
+			Ok(ids) => ids,
+			Err(e) => {
+				log_warn!(
+					logger,
+					"Failed to read MPP melt quote IDs; starting with empty set: {e:?}"
+				);
+				HashSet::new()
+			},
+		};
+		if !mpp_quote_ids.is_empty() {
+			if let Ok(active_melts) = cashu_wallet.get_active_melt_quotes().await {
+				let active_ids: HashSet<String> = active_melts.into_iter().map(|q| q.id).collect();
+				let orig_len = mpp_quote_ids.len();
+				mpp_quote_ids.retain(|id| active_ids.contains(id));
+				if mpp_quote_ids.len() != orig_len {
+					if let Err(e) = write_mpp_quote_ids(&store, &mpp_quote_ids).await {
+						log_warn!(logger, "Failed to prune MPP melt quote IDs: {e:?}");
+					}
+				}
+			}
 		}
 
 		// Initialize npub.cash if configured
@@ -677,6 +725,9 @@ impl Cashu {
 			event_queue,
 			tx_metadata,
 			runtime,
+			store,
+			mpp_quote_ids: Arc::new(RwLock::new(mpp_quote_ids)),
+			mpp_quote_persist_lock: Arc::new(TokioMutex::new(())),
 			npubcash_url,
 			npub,
 		})
@@ -692,6 +743,20 @@ impl Cashu {
 		let xonly_bytes = keys.public_key().to_bytes();
 		let hrp = Hrp::parse("npub").expect("valid hrp");
 		encode::<Bech32>(hrp, &xonly_bytes).map_err(|e| format!("bech32 encode: {e}"))
+	}
+
+	async fn record_mpp_quote_id(&self, quote_id: &str) {
+		let _persist_guard = self.mpp_quote_persist_lock.lock().await;
+		let snapshot = {
+			let mut ids = self.mpp_quote_ids.write().unwrap();
+			if !ids.insert(quote_id.to_string()) {
+				return;
+			}
+			ids.clone()
+		};
+		if let Err(e) = write_mpp_quote_ids(&self.store, &snapshot).await {
+			log_warn!(self.logger, "Failed to persist MPP melt quote ID {quote_id}: {e:?}");
+		}
 	}
 
 	/// Executes a previously-created melt quote in a background task, emitting a
@@ -1050,6 +1115,63 @@ fn convert_amount(cdk_amount: CdkAmount, unit: &CurrencyUnit) -> Result<Amount, 
 	}
 }
 
+fn amount_to_cdk_quote_amount(
+	amount: Amount, unit: &CurrencyUnit,
+) -> Result<CdkAmount, TrustedError> {
+	match unit {
+		CurrencyUnit::Sat => Ok(CdkAmount::from(amount.milli_sats() / 1_000)),
+		CurrencyUnit::Msat => Ok(CdkAmount::from(amount.milli_sats())),
+		unit => {
+			Err(TrustedError::Other(format!("Unsupported currency unit {unit} for Cashu wallet")))
+		},
+	}
+}
+
+fn bolt11_melt_options(
+	invoice: &Bolt11Invoice, amount: Amount,
+) -> Result<Option<MeltOptions>, TrustedError> {
+	match invoice.amount_milli_satoshis() {
+		Some(invoice_msat) => {
+			if invoice_msat != amount.milli_sats() {
+				return Err(TrustedError::AmountError);
+			}
+			Ok(None)
+		},
+		None => Ok(Some(MeltOptions::Amountless {
+			amountless: Amountless { amount_msat: amount.milli_sats().into() },
+		})),
+	}
+}
+
+fn bolt12_melt_options(offer: &Offer, amount: Amount) -> Result<Option<MeltOptions>, TrustedError> {
+	match offer.amount() {
+		Some(OfferAmount::Bitcoin { amount_msats }) => {
+			if amount_msats != amount.milli_sats() {
+				return Err(TrustedError::AmountError);
+			}
+			Ok(None)
+		},
+		Some(OfferAmount::Currency { .. }) | None => Ok(Some(MeltOptions::Amountless {
+			amountless: Amountless { amount_msat: amount.milli_sats().into() },
+		})),
+	}
+}
+
+fn select_reusable_melt_quote(
+	quotes: Vec<MeltQuote>, invoice_str: &str, expected_amount: CdkAmount, unit: &CurrencyUnit,
+	mpp_quote_ids: &HashSet<String>,
+) -> Option<MeltQuote> {
+	quotes.into_iter().find(|q| {
+		q.payment_method == CdkPaymentMethod::BOLT11
+			&& &q.unit == unit
+			&& q.request == invoice_str
+			&& q.state == MeltQuoteState::Unpaid
+			&& q.used_by_operation.is_none()
+			&& q.amount == expected_amount
+			&& !mpp_quote_ids.contains(&q.id)
+	})
+}
+
 fn melt_fee_paid_msat(fee_paid: CdkAmount, unit: &CurrencyUnit) -> Result<u64, TrustedError> {
 	Ok(convert_amount(fee_paid, unit)?.milli_sats())
 }
@@ -1111,10 +1233,7 @@ mod tests {
 	fn test_sqlite_store(name: &str) -> (std::path::PathBuf, Arc<dyn DynStore>) {
 		let path = std::env::temp_dir().join(format!(
 			"orange-sdk-cashu-{name}-{}",
-			std::time::SystemTime::now()
-				.duration_since(std::time::UNIX_EPOCH)
-				.unwrap()
-				.as_nanos()
+			std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
 		));
 		let store = SqliteStore::new(path.clone(), Some("orange.sqlite".to_string()), None)
 			.expect("sqlite store");
@@ -1148,6 +1267,28 @@ mod tests {
 		)
 	}
 
+	fn dummy_melt_quote(
+		id: &str, request: &str, amount: u64, state: MeltQuoteState,
+		used_by_operation: Option<String>,
+	) -> MeltQuote {
+		MeltQuote {
+			id: id.to_string(),
+			mint_url: None,
+			unit: CurrencyUnit::Sat,
+			amount: CdkAmount::from(amount),
+			request: request.to_string(),
+			fee_reserve: CdkAmount::from(2),
+			state,
+			expiry: u64::MAX,
+			payment_proof: None,
+			estimated_blocks: None,
+			fee_index: None,
+			payment_method: CdkPaymentMethod::BOLT11,
+			used_by_operation,
+			version: 0,
+		}
+	}
+
 	#[tokio::test]
 	async fn npub_from_wallet_matches_cdk_nip06_and_differs_from_legacy_seed_prefix() {
 		let (path, store) = test_sqlite_store("npub-nip06");
@@ -1169,16 +1310,85 @@ mod tests {
 		let expected_npub = encode::<Bech32>(hrp, &expected_xonly.serialize()).unwrap();
 
 		// Legacy &seed[..32] npub that orange-sdk previously advertised
-		let (legacy_xonly, _) = SecretKey::from_slice(&seed[..32])
-			.unwrap()
-			.public_key(&secp)
-			.x_only_public_key();
+		let (legacy_xonly, _) =
+			SecretKey::from_slice(&seed[..32]).unwrap().public_key(&secp).x_only_public_key();
 		let legacy_npub = encode::<Bech32>(hrp, &legacy_xonly.serialize()).unwrap();
 
 		assert_eq!(npub, expected_npub);
 		assert_ne!(npub, legacy_npub);
 
 		drop(wallet);
+		drop(store);
+		std::fs::remove_dir_all(path).unwrap();
+	}
+
+	#[test]
+	fn select_reusable_melt_quote_rejects_mismatched_amount_pending_reserved_and_mpp() {
+		let invoice = dummy_bolt11(None, [1u8; 32]).to_string();
+		let mut mpp_ids = HashSet::new();
+		mpp_ids.insert("q_mpp".to_string());
+
+		let quotes = vec![
+			// Earlier high-amount quote on amountless invoice: must not be matched for A_low.
+			dummy_melt_quote("q_high", &invoice, 10_000, MeltQuoteState::Unpaid, None),
+			// Pending quote with matching amount: must not be matched.
+			dummy_melt_quote("q_pending", &invoice, 1_000, MeltQuoteState::Pending, None),
+			// Reserved quote with matching amount: must not be matched.
+			dummy_melt_quote(
+				"q_reserved",
+				&invoice,
+				1_000,
+				MeltQuoteState::Unpaid,
+				Some("op-1".to_string()),
+			),
+			// Partial MPP quote with matching amount: must not be matched by full pay.
+			dummy_melt_quote("q_mpp", &invoice, 1_000, MeltQuoteState::Unpaid, None),
+			// Valid Unpaid unreserved non-MPP quote for exact requested amount.
+			dummy_melt_quote("q_ok", &invoice, 1_000, MeltQuoteState::Unpaid, None),
+		];
+
+		let selected = select_reusable_melt_quote(
+			quotes,
+			&invoice,
+			CdkAmount::from(1_000),
+			&CurrencyUnit::Sat,
+			&mpp_ids,
+		);
+		assert_eq!(selected.map(|q| q.id), Some("q_ok".to_string()));
+	}
+
+	#[test]
+	fn bolt11_melt_options_only_sets_amountless_for_amountless_invoices() {
+		let fixed = dummy_bolt11(Some(50_000), [2u8; 32]);
+		assert!(
+			bolt11_melt_options(&fixed, Amount::from_milli_sats(50_000).unwrap())
+				.unwrap()
+				.is_none()
+		);
+		assert!(matches!(
+			bolt11_melt_options(&fixed, Amount::from_milli_sats(40_000).unwrap()),
+			Err(TrustedError::AmountError)
+		));
+
+		let amountless = dummy_bolt11(None, [3u8; 32]);
+		assert!(matches!(
+			bolt11_melt_options(&amountless, Amount::from_milli_sats(25_000).unwrap()).unwrap(),
+			Some(MeltOptions::Amountless { amountless: Amountless { amount_msat } })
+				if amount_msat == CdkAmount::from(25_000)
+		));
+	}
+
+	#[tokio::test]
+	async fn mpp_quote_ids_persist_across_store_reopen() {
+		let (path, store) = test_sqlite_store("mpp-ids");
+		let mut ids = HashSet::new();
+		ids.insert("mpp-quote-1".to_string());
+		ids.insert("mpp-quote-2".to_string());
+		write_mpp_quote_ids(&store, &ids).await.unwrap();
+
+		let loaded = read_mpp_quote_ids(&store).await.unwrap();
+		assert_eq!(loaded, ids);
+
 		drop(store);
 		std::fs::remove_dir_all(path).unwrap();
 	}
