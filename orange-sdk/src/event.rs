@@ -356,13 +356,32 @@ impl EventQueue {
 		matches!(self.tx_metadata.read().get(id).map(|m| m.ty), Some(TxType::MppPayment { .. }))
 	}
 
+	/// Records a reconciled terminal outcome for an MPP leg (used on startup when a backend
+	/// recovered a payment across a restart without re-emitting an event) and pushes the combined
+	/// event if both legs have now resolved.
+	pub(crate) async fn reconcile_mpp_leg(
+		&self, leg_id: PaymentId, success: Option<(u64, [u8; 32])>,
+	) -> Result<(), ldk_node::lightning::io::Error> {
+		let combined = self.tx_metadata.record_mpp_leg(leg_id, success).await;
+		self.push_combined_mpp(combined).await
+	}
+
 	/// Surfaces the single combined event for a multi-path payment, or nothing if the payment is
 	/// still waiting on its other leg (or already produced its combined event).
 	async fn push_combined_mpp(
 		&self, combined: Option<(PaymentId, MppOutcome)>,
 	) -> Result<(), ldk_node::lightning::io::Error> {
 		match combined {
-			Some((surface_id, MppOutcome::Succeeded { payment_hash, preimage, fee_msat })) => {
+			Some((
+				surface_id,
+				MppOutcome::Succeeded { payment_hash, preimage, fee_msat, partial_failure },
+			)) => {
+				if partial_failure {
+					log_warn!(
+						self.logger.as_ref(),
+						"MPP payment {surface_id} settled on one leg after the sibling leg failed"
+					);
+				}
 				self.push_event(Event::PaymentSuccessful {
 					payment_id: surface_id,
 					payment_hash: PaymentHash(payment_hash),
@@ -489,6 +508,8 @@ mod tests {
 				preimage: None,
 				failed: false,
 				finalized: false,
+				trusted_failed: None,
+				lightning_failed: None,
 			},
 			time: Duration::from_secs(1),
 		}

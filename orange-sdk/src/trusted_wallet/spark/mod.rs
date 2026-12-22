@@ -6,7 +6,9 @@ use crate::bitcoin::Network;
 use crate::bitcoin::hex::FromHex;
 use crate::logging::Logger;
 use crate::store::{PaymentId, TxMetadataStore, TxStatus};
-use crate::trusted_wallet::{Payment, TrustedError, TrustedWalletInterface};
+use crate::trusted_wallet::{
+	Payment, PreparedPartialPayment, TrustedError, TrustedWalletInterface,
+};
 use crate::{Event, EventQueue, InitFailure, Seed, WalletConfig};
 
 use crate::dyn_store::DynStore;
@@ -273,6 +275,27 @@ impl TrustedWalletInterface for Spark {
 		// Spark pays the full invoice through the Spark service, so partial MPP payments are not
 		// supported.
 		false
+	}
+
+	fn max_partial_payment_amount(
+		&self, _invoice: Bolt11Invoice, _max_amount: Amount,
+	) -> Pin<Box<dyn Future<Output = Result<Amount, TrustedError>> + Send + '_>> {
+		Box::pin(async move {
+			Err(TrustedError::UnsupportedOperation(
+				"Spark wallet does not support partial payments".to_owned(),
+			))
+		})
+	}
+
+	fn prepare_pay_partial(
+		&self, _invoice: Bolt11Invoice, _partial_amount: Amount,
+	) -> Pin<Box<dyn Future<Output = Result<PreparedPartialPayment, TrustedError>> + Send + '_>>
+	{
+		Box::pin(async move {
+			Err(TrustedError::UnsupportedOperation(
+				"Spark wallet does not support partial payments".to_owned(),
+			))
+		})
 	}
 
 	fn pay_partial(

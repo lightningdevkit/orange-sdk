@@ -4,7 +4,9 @@ use crate::bitcoin::hex::DisplayHex;
 use crate::logging::Logger;
 use crate::runtime::Runtime;
 use crate::store::{PaymentId, TxMetadataStore, TxStatus};
-use crate::trusted_wallet::{Payment, TrustedError, TrustedWalletInterface};
+use crate::trusted_wallet::{
+	Payment, PreparedPartialPayment, TrustedError, TrustedWalletInterface,
+};
 use crate::{Event, EventQueue, InitFailure, Seed, WalletConfig};
 
 use crate::dyn_store::DynStore;
@@ -21,7 +23,7 @@ use bitcoin_payment_instructions::PaymentMethod;
 use bitcoin_payment_instructions::amount::Amount;
 
 use cdk::amount::SplitTarget;
-use cdk::nuts::nut00::PaymentMethod as CdkPaymentMethod;
+use cdk::nuts::nut00::{PaymentMethod as CdkPaymentMethod, ProofsMethods};
 use cdk::nuts::nut23::Amountless;
 use cdk::nuts::{CurrencyUnit, MeltOptions, MeltQuoteState, Proof};
 use cdk::wallet::types::{Transaction, TransactionDirection, TransactionStatus};
@@ -30,7 +32,7 @@ use cdk::{Amount as CdkAmount, StreamExt};
 
 use graduated_rebalancer::ReceivedLightningPayment;
 
-use tokio::sync::{Mutex as TokioMutex, mpsc, watch};
+use tokio::sync::{Mutex as TokioMutex, mpsc, oneshot, watch};
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -76,6 +78,7 @@ pub struct Cashu {
 	store: Arc<dyn DynStore>,
 	mpp_quote_ids: Arc<RwLock<HashSet<String>>>,
 	mpp_quote_persist_lock: Arc<TokioMutex<()>>,
+	prepared_mpp_quotes: Arc<TokioMutex<HashMap<(String, CdkAmount), String>>>,
 	npubcash_url: Option<String>,
 	npub: Option<String>,
 }
@@ -346,9 +349,9 @@ impl TrustedWalletInterface for Cashu {
 		self.supports_mpp.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
-	fn pay_partial(
-		&self, invoice: Bolt11Invoice, partial_amount: Amount,
-	) -> Pin<Box<dyn Future<Output = Result<[u8; 32], TrustedError>> + Send + '_>> {
+	fn max_partial_payment_amount(
+		&self, invoice: Bolt11Invoice, max_amount: Amount,
+	) -> Pin<Box<dyn Future<Output = Result<Amount, TrustedError>> + Send + '_>> {
 		Box::pin(async move {
 			if !self.supports_mpp.load(std::sync::atomic::Ordering::Relaxed) {
 				return Err(TrustedError::UnsupportedOperation(
@@ -356,24 +359,214 @@ impl TrustedWalletInterface for Cashu {
 				));
 			}
 
-			// An MPP melt declares the partial amount this mint should pay toward the invoice; the
-			// remainder is paid out of the lightning wallet over the same payment hash.
-			let melt_options = Some(MeltOptions::new_mpp(partial_amount.milli_sats()));
-			let payment_hash = Some(invoice.payment_hash());
+			let proofs = self.cashu_wallet.get_unspent_proofs().await.map_err(|e| {
+				TrustedError::WalletOperationFailed(format!("Failed to get unspent proofs: {e}"))
+			})?;
+			let balance = proofs.total_amount().map_err(|e| {
+				TrustedError::WalletOperationFailed(format!("Failed to sum unspent proofs: {e}"))
+			})?;
+			if balance == CdkAmount::ZERO {
+				return Ok(Amount::ZERO);
+			}
 
-			let quote = self
+			let max_cdk = balance.min(amount_to_cdk_quote_amount(max_amount, &self.unit)?);
+			let input_fee = self
 				.cashu_wallet
-				.melt_quote(CdkPaymentMethod::BOLT11, invoice.to_string(), melt_options, None)
+				.get_proofs_fee(&proofs)
 				.await
 				.map_err(|e| {
 					TrustedError::WalletOperationFailed(format!(
-						"Failed to create MPP melt quote: {e}"
+						"Failed to calculate proof input fee: {e}"
+					))
+				})?
+				.total;
+
+			let Some(mut candidate) = max_cdk.checked_sub(input_fee) else {
+				return Ok(Amount::ZERO);
+			};
+			if candidate == CdkAmount::ZERO {
+				return Ok(Amount::ZERO);
+			}
+
+			let invoice_str = invoice.to_string();
+			let mut attempted = HashSet::new();
+
+			const MAX_MPP_QUOTE_ATTEMPTS: usize = 8;
+			for _ in 0..MAX_MPP_QUOTE_ATTEMPTS {
+				if candidate == CdkAmount::ZERO || !attempted.insert(candidate) {
+					break;
+				}
+				let candidate_amount = convert_amount(candidate, &self.unit)?;
+				let melt_options = Some(MeltOptions::new_mpp(candidate_amount.milli_sats()));
+				let quote = self
+					.cashu_wallet
+					.melt_quote(CdkPaymentMethod::BOLT11, invoice_str.clone(), melt_options, None)
+					.await
+					.map_err(|e| {
+						TrustedError::WalletOperationFailed(format!(
+							"Failed to create MPP melt quote: {e}"
+						))
+					})?;
+				self.record_mpp_quote_id(&quote.id).await;
+
+				let required_with_input = quote
+					.amount
+					.checked_add(quote.fee_reserve)
+					.and_then(|v| v.checked_add(input_fee));
+				if required_with_input.is_none_or(|n| n > balance) {
+					let fees = quote.fee_reserve.checked_add(input_fee);
+					let next = fees.and_then(|f| balance.checked_sub(f));
+					let Some(mut next_candidate) = next else {
+						return Ok(Amount::ZERO);
+					};
+					next_candidate = next_candidate.min(max_cdk);
+					if next_candidate >= candidate {
+						next_candidate = CdkAmount::from(u64::from(candidate) / 2);
+					}
+					candidate = next_candidate;
+					continue;
+				}
+
+				match self.cashu_wallet.prepare_melt(&quote.id, HashMap::new()).await {
+					Ok(prepared) => {
+						if let Err(e) = prepared.cancel().await {
+							log_error!(
+								self.logger,
+								"Failed to cancel probe prepare_melt for MPP quote {}: {e}",
+								quote.id
+							);
+							return Err(TrustedError::WalletOperationFailed(format!(
+								"Failed to release probe MPP melt reservation: {e}"
+							)));
+						}
+						let mut cache = self.prepared_mpp_quotes.lock().await;
+						// Replace any stale entries for this invoice and bound cache size.
+						cache.retain(|(inv, _), _| inv != &invoice_str);
+						if cache.len() >= 16 {
+							cache.clear();
+						}
+						cache.insert((invoice_str, quote.amount), quote.id);
+						return convert_amount(quote.amount, &self.unit);
+					},
+					Err(cdk::Error::InsufficientFunds) => {
+						// Account for any swap/output fees that `prepare_melt` needed beyond raw
+						// input fees and retry with a smaller partial amount.
+						let est_fee_cdk = self
+							.estimate_input_fee(quote.amount + quote.fee_reserve)
+							.await
+							.ok()
+							.and_then(|f| amount_to_cdk_quote_amount(f, &self.unit).ok())
+							.unwrap_or(input_fee);
+						let total_fees = quote
+							.fee_reserve
+							.checked_add(est_fee_cdk)
+							.unwrap_or_else(|| CdkAmount::from(u64::MAX));
+						let mut next_candidate =
+							balance.checked_sub(total_fees).unwrap_or(CdkAmount::ZERO).min(max_cdk);
+						if next_candidate >= candidate {
+							next_candidate =
+								CdkAmount::from(u64::from(candidate).saturating_sub(1));
+						}
+						candidate = next_candidate;
+					},
+					Err(e) => {
+						return Err(TrustedError::WalletOperationFailed(format!(
+							"Failed to prepare MPP melt quote: {e}"
+						)));
+					},
+				}
+			}
+
+			Ok(Amount::ZERO)
+		})
+	}
+
+	fn prepare_pay_partial(
+		&self, invoice: Bolt11Invoice, partial_amount: Amount,
+	) -> Pin<Box<dyn Future<Output = Result<PreparedPartialPayment, TrustedError>> + Send + '_>>
+	{
+		Box::pin(async move {
+			if !self.supports_mpp.load(std::sync::atomic::Ordering::Relaxed) {
+				return Err(TrustedError::UnsupportedOperation(
+					"Cashu mint does not support partial (MPP) payments".to_owned(),
+				));
+			}
+
+			let invoice_str = invoice.to_string();
+			let expected_amount = amount_to_cdk_quote_amount(partial_amount, &self.unit)?;
+			let payment_hash = Some(invoice.payment_hash());
+
+			let cached_quote_id = self
+				.prepared_mpp_quotes
+				.lock()
+				.await
+				.remove(&(invoice_str.clone(), expected_amount));
+			let quote_id = if let Some(cached_id) = cached_quote_id {
+				let active = self.cashu_wallet.get_active_melt_quotes().await.map_err(|e| {
+					TrustedError::WalletOperationFailed(format!(
+						"Failed to get active melt quotes: {e}"
 					))
 				})?;
-			self.record_mpp_quote_id(&quote.id).await;
+				let still_usable = active.iter().any(|q| {
+					q.id == cached_id
+						&& q.request == invoice_str
+						&& q.amount == expected_amount
+						&& q.state == MeltQuoteState::Unpaid
+						&& q.used_by_operation.is_none()
+				});
+				if still_usable {
+					cached_id
+				} else {
+					let melt_options = Some(MeltOptions::new_mpp(partial_amount.milli_sats()));
+					let quote = self
+						.cashu_wallet
+						.melt_quote(CdkPaymentMethod::BOLT11, invoice_str, melt_options, None)
+						.await
+						.map_err(|e| {
+							TrustedError::WalletOperationFailed(format!(
+								"Failed to create MPP melt quote: {e}"
+							))
+						})?;
+					self.record_mpp_quote_id(&quote.id).await;
+					if quote.amount != expected_amount {
+						return Err(TrustedError::AmountError);
+					}
+					quote.id
+				}
+			} else {
+				// An MPP melt declares the partial amount this mint should pay toward the invoice;
+				// the remainder is paid out of the lightning wallet over the same payment hash.
+				let melt_options = Some(MeltOptions::new_mpp(partial_amount.milli_sats()));
+				let quote = self
+					.cashu_wallet
+					.melt_quote(CdkPaymentMethod::BOLT11, invoice_str, melt_options, None)
+					.await
+					.map_err(|e| {
+						TrustedError::WalletOperationFailed(format!(
+							"Failed to create MPP melt quote: {e}"
+						))
+					})?;
+				self.record_mpp_quote_id(&quote.id).await;
+				if quote.amount != expected_amount {
+					return Err(TrustedError::AmountError);
+				}
+				quote.id
+			};
 
-			let payment_id = Self::id_to_32_byte_array(&quote.id);
-			self.spawn_melt(quote.id.clone(), payment_id, payment_hash);
+			let payment_id = Self::id_to_32_byte_array(&quote_id);
+			// Prepare synchronously (reserving proofs and validating balance + fee reserve + input
+			// fees) and gate confirmation on the returned `PreparedPartialPayment` handle.
+			self.spawn_prepared_melt(quote_id, payment_id, payment_hash).await
+		})
+	}
+
+	fn pay_partial(
+		&self, invoice: Bolt11Invoice, partial_amount: Amount,
+	) -> Pin<Box<dyn Future<Output = Result<[u8; 32], TrustedError>> + Send + '_>> {
+		Box::pin(async move {
+			let prepared = self.prepare_pay_partial(invoice, partial_amount).await?;
+			let payment_id = prepared.payment_id;
+			prepared.confirm();
 			Ok(payment_id)
 		})
 	}
@@ -728,6 +921,7 @@ impl Cashu {
 			store,
 			mpp_quote_ids: Arc::new(RwLock::new(mpp_quote_ids)),
 			mpp_quote_persist_lock: Arc::new(TokioMutex::new(())),
+			prepared_mpp_quotes: Arc::new(TokioMutex::new(HashMap::new())),
 			npubcash_url,
 			npub,
 		})
@@ -785,150 +979,237 @@ impl Cashu {
 				prepared.confirm().await
 			}
 			.await;
-			match melt_result {
-				Ok(res) => {
-					match res.state() {
-						MeltQuoteState::Paid => {
-							log_info!(logger, "Successfully sent for quote: {quote_id}");
+			Self::handle_melt_result(
+				melt_result,
+				&quote_id,
+				payment_id,
+				payment_hash,
+				&unit,
+				&logger,
+				&event_queue,
+				&tx_metadata,
+				&payment_success_sender,
+			)
+			.await;
+		});
+	}
 
-							let payment_id = PaymentId::Trusted(payment_id);
-							let is_rebalance = {
-								let map = tx_metadata.read();
-								map.get(&payment_id).is_some_and(|m| m.ty.is_rebalance())
-							};
-							if is_rebalance {
-								// make sure we still send payment success
-								payment_success_sender.send(()).unwrap();
-								return;
-							}
+	/// Prepares a melt quote synchronously (reserving proofs and checking fees/balance) and waits
+	/// for a commit/cancel signal before confirming it in a background task. If preparation fails,
+	/// the caller drops before receiving the handle, or the handle is cancelled, reserved proofs
+	/// are released cleanly without submitting an orphaned melt or emitting `PaymentFailed`.
+	async fn spawn_prepared_melt(
+		&self, quote_id: String, payment_id: [u8; 32], payment_hash: Option<PaymentHash>,
+	) -> Result<PreparedPartialPayment, TrustedError> {
+		let cashu_wallet = Arc::clone(&self.cashu_wallet);
+		let unit = self.unit.clone();
+		let logger = Arc::clone(&self.logger);
+		let event_queue = Arc::clone(&self.event_queue);
+		let tx_metadata = self.tx_metadata.clone();
+		let payment_success_sender = self.payment_success_sender.clone();
+		let (ready_tx, ready_rx) = oneshot::channel::<Result<(), cdk::Error>>();
+		let (commit_tx, commit_rx) = oneshot::channel::<bool>();
+		self.runtime.spawn_background_task(async move {
+			let mut metadata = HashMap::new();
+			if let Some(hash) = &payment_hash {
+				metadata.insert(PAYMENT_HASH_METADATA_KEY.to_string(), hash.to_string());
+			}
 
-							let preimage: Option<PaymentPreimage> = match res.payment_proof() {
-								Some(str) => match FromHex::from_hex(str) {
-									Ok(b) => Some(PaymentPreimage(b)),
-									Err(e) => {
-										log_error!(
-											logger,
-											"Failed to decode preimage ({:?}) for quote {quote_id}: {e}",
-											res.payment_proof()
-										);
-										None
-									},
-								},
-								None => {
-									// Expected for same-mint payments: when the melt's
-									// bolt11 destination is a mint quote on this same
-									// mint, cdk-mintd settles internally — no Lightning
-									// payment occurs, so there is no preimage to return.
-									// The success path below already tolerates None
-									// (hash falls back to the invoice payment_hash).
-									log_info!(
-										logger,
-										"Melt for quote {quote_id} settled without a preimage (internal/same-mint settlement)"
-									);
-									None
-								},
-							};
-
-							let hash = match payment_hash {
-								Some(hash) => hash,
-								None => {
-									match preimage {
-										Some(pre) => {
-											let hash = Sha256::hash(&pre.0);
-											PaymentHash(hash.to_byte_array())
-										},
-										None => {
-											log_error!(
-												logger,
-												"Melt succeeded but no payment hash or preimage for quote: {quote_id}"
-											);
-											PaymentHash([0u8; 32]) // Placeholder, should not happen
-										},
-									}
-								},
-							};
-
-							let payment_preimage = preimage.unwrap_or(PaymentPreimage([0u8; 32]));
-
-							if tx_metadata
-								.set_preimage(payment_id, payment_preimage.0)
-								.await
-								.is_err()
-							{
-								log_error!(
-									logger,
-									"Failed to set preimage for payment {payment_id:?}"
-								);
-							}
-
-							let fee_paid_msat = match melt_fee_paid_msat(res.fee_paid(), &unit) {
-								Ok(fee_msat) => Some(fee_msat),
-								Err(e) => {
-									log_error!(
-										logger,
-										"Failed to convert fee paid for quote {quote_id}: {e:?}"
-									);
-									None
-								},
-							};
-							let _ = event_queue
-								.add_event(Event::PaymentSuccessful {
-									payment_id,
-									payment_hash: hash,
-									payment_preimage,
-									fee_paid_msat,
-								})
-								.await;
-
-							payment_success_sender.send(()).unwrap();
-						},
-						MeltQuoteState::Failed => {
-							log_error!(logger, "Melt failed for quote: {quote_id}");
-							let payment_id = PaymentId::Trusted(payment_id);
-							let is_rebalance = {
-								let map = tx_metadata.read();
-								map.get(&payment_id).is_some_and(|m| m.ty.is_rebalance())
-							};
-
-							if !is_rebalance {
-								let _ = event_queue
-									.add_event(Event::PaymentFailed {
-										payment_id,
-										payment_hash,
-										reason: None,
-									})
-									.await;
-							}
-						},
-						state => {
+			let prepared = match cashu_wallet.prepare_melt(&quote_id, metadata).await {
+				Ok(prepared) => {
+					if ready_tx.send(Ok(())).is_err() {
+						// Caller was dropped/cancelled before receiving the prepared handle.
+						if let Err(e) = prepared.cancel().await {
 							log_error!(
 								logger,
-								"Melt in unknown state {state} for quote: {quote_id}"
+								"Failed to cancel dropped prepared melt for quote {quote_id}: {e}"
 							);
-							// todo should we watch for it to complete?
-						},
+						}
+						return;
 					}
+					prepared
 				},
 				Err(e) => {
-					log_error!(logger, "Failed to melt quote {quote_id}: {e}");
-					let payment_id = PaymentId::Trusted(payment_id);
-					let is_rebalance = {
-						let map = tx_metadata.read();
-						map.get(&payment_id).is_some_and(|m| m.ty.is_rebalance())
-					};
+					let _ = ready_tx.send(Err(e));
+					return;
+				},
+			};
 
-					if !is_rebalance {
-						let _ = event_queue
-							.add_event(Event::PaymentFailed {
-								payment_id,
-								payment_hash,
-								reason: None,
-							})
-							.await;
+			match commit_rx.await {
+				Ok(true) => {
+					let melt_result = prepared.confirm().await;
+					Self::handle_melt_result(
+						melt_result,
+						&quote_id,
+						payment_id,
+						payment_hash,
+						&unit,
+						&logger,
+						&event_queue,
+						&tx_metadata,
+						&payment_success_sender,
+					)
+					.await;
+				},
+				Ok(false) | Err(_) => {
+					if let Err(e) = prepared.cancel().await {
+						log_error!(
+							logger,
+							"Failed to cancel prepared melt for quote {quote_id}: {e}"
+						);
 					}
 				},
 			}
 		});
+
+		match ready_rx.await {
+			Ok(Ok(())) => Ok(PreparedPartialPayment::two_phase(payment_id, commit_tx)),
+			Ok(Err(cdk::Error::InsufficientFunds)) => Err(TrustedError::InsufficientFunds),
+			Ok(Err(e)) => {
+				Err(TrustedError::WalletOperationFailed(format!("Failed to prepare melt: {e}")))
+			},
+			Err(_) => Err(TrustedError::WalletOperationFailed(
+				"Melt preparation task terminated unexpectedly".to_owned(),
+			)),
+		}
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	async fn handle_melt_result(
+		melt_result: Result<cdk::types::FinalizedMelt, cdk::Error>, quote_id: &str,
+		payment_id: [u8; 32], payment_hash: Option<PaymentHash>, unit: &CurrencyUnit,
+		logger: &Logger, event_queue: &EventQueue, tx_metadata: &TxMetadataStore,
+		payment_success_sender: &watch::Sender<()>,
+	) {
+		match melt_result {
+			Ok(res) => {
+				match res.state() {
+					MeltQuoteState::Paid => {
+						log_info!(logger, "Successfully sent for quote: {quote_id}");
+
+						let payment_id = PaymentId::Trusted(payment_id);
+						let is_rebalance = {
+							let map = tx_metadata.read();
+							map.get(&payment_id).is_some_and(|m| m.ty.is_rebalance())
+						};
+						if is_rebalance {
+							// make sure we still send payment success
+							payment_success_sender.send(()).unwrap();
+							return;
+						}
+
+						let preimage: Option<PaymentPreimage> = match res.payment_proof() {
+							Some(str) => match FromHex::from_hex(str) {
+								Ok(b) => Some(PaymentPreimage(b)),
+								Err(e) => {
+									log_error!(
+										logger,
+										"Failed to decode preimage ({:?}) for quote {quote_id}: {e}",
+										res.payment_proof()
+									);
+									None
+								},
+							},
+							None => {
+								// Expected for same-mint payments: when the melt's
+								// bolt11 destination is a mint quote on this same
+								// mint, cdk-mintd settles internally — no Lightning
+								// payment occurs, so there is no preimage to return.
+								// The success path below already tolerates None
+								// (hash falls back to the invoice payment_hash).
+								log_info!(
+									logger,
+									"Melt for quote {quote_id} settled without a preimage (internal/same-mint settlement)"
+								);
+								None
+							},
+						};
+
+						let hash = match payment_hash {
+							Some(hash) => hash,
+							None => {
+								match preimage {
+									Some(pre) => {
+										let hash = Sha256::hash(&pre.0);
+										PaymentHash(hash.to_byte_array())
+									},
+									None => {
+										log_error!(
+											logger,
+											"Melt succeeded but no payment hash or preimage for quote: {quote_id}"
+										);
+										PaymentHash([0u8; 32]) // Placeholder, should not happen
+									},
+								}
+							},
+						};
+
+						let payment_preimage = preimage.unwrap_or(PaymentPreimage([0u8; 32]));
+
+						if tx_metadata.set_preimage(payment_id, payment_preimage.0).await.is_err() {
+							log_error!(logger, "Failed to set preimage for payment {payment_id:?}");
+						}
+
+						let fee_paid_msat = match melt_fee_paid_msat(res.fee_paid(), unit) {
+							Ok(fee_msat) => Some(fee_msat),
+							Err(e) => {
+								log_error!(
+									logger,
+									"Failed to convert fee paid for quote {quote_id}: {e:?}"
+								);
+								None
+							},
+						};
+						let _ = event_queue
+							.add_event(Event::PaymentSuccessful {
+								payment_id,
+								payment_hash: hash,
+								payment_preimage,
+								fee_paid_msat,
+							})
+							.await;
+
+						payment_success_sender.send(()).unwrap();
+					},
+					MeltQuoteState::Failed => {
+						log_error!(logger, "Melt failed for quote: {quote_id}");
+						let payment_id = PaymentId::Trusted(payment_id);
+						let is_rebalance = {
+							let map = tx_metadata.read();
+							map.get(&payment_id).is_some_and(|m| m.ty.is_rebalance())
+						};
+
+						if !is_rebalance {
+							let _ = event_queue
+								.add_event(Event::PaymentFailed {
+									payment_id,
+									payment_hash,
+									reason: None,
+								})
+								.await;
+						}
+					},
+					state => {
+						log_error!(logger, "Melt in unknown state {state} for quote: {quote_id}");
+						// todo should we watch for it to complete?
+					},
+				}
+			},
+			Err(e) => {
+				log_error!(logger, "Failed to melt quote {quote_id}: {e}");
+				let payment_id = PaymentId::Trusted(payment_id);
+				let is_rebalance = {
+					let map = tx_metadata.read();
+					map.get(&payment_id).is_some_and(|m| m.ty.is_rebalance())
+				};
+
+				if !is_rebalance {
+					let _ = event_queue
+						.add_event(Event::PaymentFailed { payment_id, payment_hash, reason: None })
+						.await;
+				}
+			},
+		}
 	}
 
 	/// Convert an ID string to a 32-byte array
@@ -1488,5 +1769,185 @@ mod tests {
 			},
 			other => panic!("unexpected events: {other:?}"),
 		}
+	}
+
+	#[cfg(feature = "_cashu-tests")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn cashu_mpp_sizes_for_fee_reserve_and_fails_sync_on_insufficient_funds() {
+		use crate::logging::LoggerType;
+		use crate::{ChainSource, Network, StorageConfig, Tunables, WalletConfig};
+
+		// Start a real local CDK mint with a non-zero fee reserve (5 sats) and MPP enabled.
+		let mint_db = Arc::new(cdk_sqlite::mint::memory::empty().await.unwrap());
+		let backend = Arc::new(cdk_fake_wallet::FakeWallet::new(
+			cdk::types::FeeReserve { min_fee_reserve: 5.into(), percent_fee_reserve: 0.0 },
+			Default::default(),
+			Default::default(),
+			0,
+			CurrencyUnit::Sat,
+		));
+		let mut builder = cdk::mint::MintBuilder::new(mint_db.clone());
+		builder.configure_unit(CurrencyUnit::Sat, cdk::mint::UnitConfig::default()).unwrap();
+		builder
+			.add_payment_processor(
+				CurrencyUnit::Sat,
+				cdk::nuts::PaymentMethod::BOLT11,
+				cdk::mint::MintMeltLimits::new(0, u64::MAX),
+				backend.clone(),
+			)
+			.await
+			.unwrap();
+		let mint = Arc::new(builder.build_with_seed(mint_db, &[42; 64]).await.unwrap());
+		mint.start().await.unwrap();
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		let router =
+			cdk_axum::create_mint_router(mint.clone(), vec!["bolt11".into()]).await.unwrap();
+		let server = tokio::spawn(async move {
+			axum::serve(listener, router).await.unwrap();
+		});
+
+		let (path, store) = test_sqlite_store("mpp-fee-reserve");
+		write_has_recovered(&store, true).await.unwrap();
+		let logger = Arc::new(Logger::new(&LoggerType::LogFacade).unwrap());
+		let tx_metadata = TxMetadataStore::new(Arc::clone(&store)).await;
+		let event_queue = Arc::new(
+			EventQueue::new(Arc::clone(&store), tx_metadata.clone(), Arc::clone(&logger))
+				.await
+				.unwrap(),
+		);
+		let runtime = Arc::new(Runtime::new(Arc::clone(&logger)).unwrap());
+		let wallet_config = WalletConfig {
+			storage_config: StorageConfig::LocalSQLite(path.to_string_lossy().into_owned()),
+			logger_type: LoggerType::LogFacade,
+			chain_source: ChainSource::Esplora {
+				url: "http://127.0.0.1:1".to_string(),
+				username: None,
+				password: None,
+			},
+			lsp: (
+				"127.0.0.1:9735".parse().unwrap(),
+				ldk_node::bitcoin::secp256k1::PublicKey::from_secret_key(
+					&Secp256k1::new(),
+					&SecretKey::from_slice(&[5u8; 32]).unwrap(),
+				),
+				None,
+			),
+			scorer_url: None,
+			rgs_url: None,
+			network: Network::Regtest,
+			seed: Seed::Seed64([9u8; 64]),
+			tunables: Tunables::default(),
+			extra_config: crate::ExtraConfig::Cashu(CashuConfig {
+				mint_url: url.clone(),
+				unit: CurrencyUnit::Sat,
+				npubcash_url: None,
+			}),
+		};
+		let cashu = Cashu::init(
+			&wallet_config,
+			CashuConfig { mint_url: url, unit: CurrencyUnit::Sat, npubcash_url: None },
+			Arc::clone(&store),
+			Arc::clone(&event_queue),
+			tx_metadata,
+			logger,
+			Arc::clone(&runtime),
+		)
+		.await
+		.unwrap();
+
+		// Wait for mint info fetch to advertise NUT-15 MPP support.
+		for _ in 0..50 {
+			if cashu.supports_partial_payments() {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		assert!(cashu.supports_partial_payments());
+
+		// Mint 100 sats into the Cashu wallet.
+		let mint_quote = cashu
+			.cashu_wallet
+			.mint_quote(CdkPaymentMethod::BOLT11, Some(CdkAmount::from(100)), None, None)
+			.await
+			.unwrap();
+		cashu.cashu_wallet.mint(&mint_quote.id, SplitTarget::default(), None).await.unwrap();
+		assert_eq!(cashu.get_balance().await.unwrap(), Amount::from_sats(100).unwrap());
+
+		// Create a 200-sat invoice to pay via MPP.
+		let description = cdk_fake_wallet::FakeInvoiceDescription {
+			pay_invoice_state: MeltQuoteState::Paid,
+			check_payment_state: MeltQuoteState::Paid,
+			pay_err: false,
+			check_err: false,
+		};
+		let invoice_str = cdk_fake_wallet::create_fake_invoice(
+			200_000,
+			serde_json::to_string(&description).unwrap(),
+		)
+		.to_string();
+		let invoice = Bolt11Invoice::from_str(&invoice_str).unwrap();
+
+		// Calling pay_partial with full 100-sat balance (leaving 0 for the 5-sat fee reserve) MUST
+		// fail synchronously with InsufficientFunds and MUST NOT emit Event::PaymentFailed.
+		let err =
+			cashu.pay_partial(invoice.clone(), Amount::from_sats(100).unwrap()).await.unwrap_err();
+		assert!(
+			matches!(err, TrustedError::InsufficientFunds),
+			"expected InsufficientFunds, got {err:?}"
+		);
+		assert_eq!(event_queue.next_event().await, None);
+
+		// max_partial_payment_amount must size downward by the 5-sat fee reserve (<= 95 sats).
+		let affordable = cashu
+			.max_partial_payment_amount(invoice.clone(), Amount::from_sats(100).unwrap())
+			.await
+			.unwrap();
+		assert_eq!(affordable, Amount::from_sats(95).unwrap());
+
+		// Two-phase prepare_pay_partial followed by cancel() must release reserved proofs and
+		// emit no PaymentFailed event (simulating a synchronous LN dispatch failure).
+		let prepared = cashu.prepare_pay_partial(invoice.clone(), affordable).await.unwrap();
+		assert!(prepared.is_two_phase());
+		prepared.cancel();
+		// Allow the background task to finish cancelling the prepared melt.
+		for _ in 0..50 {
+			if cashu.get_balance().await.unwrap() == Amount::from_sats(100).unwrap() {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+		assert_eq!(cashu.get_balance().await.unwrap(), Amount::from_sats(100).unwrap());
+		assert_eq!(event_queue.next_event().await, None);
+
+		// Two-phase prepare_pay_partial followed by confirm() settles against the mint and emits
+		// PaymentSuccessful.
+		let prepared = cashu.prepare_pay_partial(invoice.clone(), affordable).await.unwrap();
+		let expected_id = PaymentId::Trusted(prepared.payment_id);
+		prepared.confirm();
+		let mut settled = None;
+		for _ in 0..100 {
+			if let Some(ev) = event_queue.next_event().await {
+				settled = Some(ev);
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+		assert!(
+			matches!(settled, Some(Event::PaymentSuccessful { payment_id, .. }) if payment_id == expected_id),
+			"expected PaymentSuccessful for {expected_id:?}, got {settled:?}"
+		);
+
+		// Every MPP quote created must be tracked so Cashu::pay never reuses it.
+		assert!(!cashu.mpp_quote_ids.read().unwrap().is_empty());
+
+		cashu.stop().await;
+		runtime.abort_cancellable_background_tasks();
+		server.abort();
+		let _ = server.await;
+		mint.stop().await.unwrap();
+		drop(cashu);
+		drop(store);
+		std::fs::remove_dir_all(path).unwrap();
 	}
 }

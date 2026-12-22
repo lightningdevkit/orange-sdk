@@ -41,6 +41,61 @@ pub struct Payment {
 	pub time_since_epoch: Duration,
 }
 
+/// Handle to a prepared partial (MPP) payment on the trusted wallet.
+///
+/// For two-phase implementations (such as Cashu), funds are reserved synchronously during
+/// preparation, and the actual payment is only submitted when [`Self::confirm`] is called. Calling
+/// [`Self::cancel`] — or dropping the handle without confirming — releases the reservation without
+/// dispatching an orphaned partial payment.
+pub struct PreparedPartialPayment {
+	/// The payment identifier for this trusted leg.
+	pub payment_id: [u8; 32],
+	commit_tx: Option<tokio::sync::oneshot::Sender<bool>>,
+}
+
+impl PreparedPartialPayment {
+	/// Creates a two-phase handle whose execution is gated on `commit_tx`.
+	#[cfg(feature = "cashu")]
+	pub(crate) fn two_phase(
+		payment_id: [u8; 32], commit_tx: tokio::sync::oneshot::Sender<bool>,
+	) -> Self {
+		Self { payment_id, commit_tx: Some(commit_tx) }
+	}
+
+	/// Creates a handle for an implementation that already dispatched the partial payment.
+	#[cfg(feature = "_test-utils")]
+	pub(crate) fn already_dispatched(payment_id: [u8; 32]) -> Self {
+		Self { payment_id, commit_tx: None }
+	}
+
+	/// Returns `true` if cancelling this handle prevents the trusted leg from being sent.
+	pub(crate) fn is_two_phase(&self) -> bool {
+		self.commit_tx.is_some()
+	}
+
+	/// Commits the prepared partial payment so it proceeds to settlement.
+	pub fn confirm(mut self) {
+		if let Some(tx) = self.commit_tx.take() {
+			let _ = tx.send(true);
+		}
+	}
+
+	/// Cancels the prepared partial payment and releases reserved funds, if two-phase.
+	pub fn cancel(mut self) {
+		if let Some(tx) = self.commit_tx.take() {
+			let _ = tx.send(false);
+		}
+	}
+}
+
+impl Drop for PreparedPartialPayment {
+	fn drop(&mut self) {
+		if let Some(tx) = self.commit_tx.take() {
+			let _ = tx.send(false);
+		}
+	}
+}
+
 pub(crate) type DynTrustedWalletInterface = dyn TrustedWalletInterface + Send + Sync;
 
 /// Represents a trait for a trusted wallet interface.
@@ -92,6 +147,25 @@ pub trait TrustedWalletInterface: Send + Sync + private::Sealed {
 	///
 	/// [`pay_partial`]: Self::pay_partial
 	fn supports_partial_payments(&self) -> bool;
+
+	/// Estimates the maximum partial amount (up to `max_amount`) this wallet can pay toward
+	/// `invoice` after reserving any required melt fees, routing fee reserves, and input fees.
+	///
+	/// Implementations that do not support partial payments should return
+	/// [`TrustedError::UnsupportedOperation`].
+	fn max_partial_payment_amount(
+		&self, invoice: Bolt11Invoice, max_amount: Amount,
+	) -> Pin<Box<dyn Future<Output = Result<Amount, TrustedError>> + Send + '_>>;
+
+	/// Prepares `partial_amount` toward `invoice` as a single part of a multi-path payment (MPP).
+	///
+	/// Two-phase implementations validate funds/fees and reserve proofs synchronously before
+	/// returning a [`PreparedPartialPayment`], deferring actual network submission until
+	/// [`PreparedPartialPayment::confirm`] is called so the caller can dispatch the sibling
+	/// Lightning leg first and cancel cleanly if that dispatch fails.
+	fn prepare_pay_partial(
+		&self, invoice: Bolt11Invoice, partial_amount: Amount,
+	) -> Pin<Box<dyn Future<Output = Result<PreparedPartialPayment, TrustedError>> + Send + '_>>;
 
 	/// Pays `partial_amount` toward the given BOLT 11 `invoice` as a single part of a
 	/// multi-path payment (MPP).

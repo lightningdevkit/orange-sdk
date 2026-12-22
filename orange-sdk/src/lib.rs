@@ -715,6 +715,17 @@ impl Wallet {
 		let trusted = trusted?;
 		let ln_wallet = ln_wallet?;
 
+		// Reconcile any unfinalized MPP payments whose legs resolved across a restart (for
+		// example, Cashu's `recover_incomplete_sagas` resolves melts without emitting events).
+		reconcile_unfinalized_mpp_payments(
+			&trusted,
+			&ln_wallet,
+			&tx_metadata,
+			&event_queue,
+			&logger,
+		)
+		.await;
+
 		let wt = Arc::new(WalletTrusted(Arc::clone(&trusted)));
 
 		let trigger = Arc::new(OrangeTrigger::new(
@@ -897,6 +908,7 @@ impl Wallet {
 						entry.accumulate(
 							MppLegKind::Trusted,
 							*total_amount_msat,
+							payment.amount.milli_sats(),
 							payment.fee.milli_sats(),
 							payment.status,
 							*ty,
@@ -1039,6 +1051,7 @@ impl Wallet {
 						entry.accumulate(
 							MppLegKind::Lightning,
 							*total_amount_msat,
+							payment.amount_msat.unwrap_or(0),
 							fee.unwrap_or(Amount::ZERO).milli_sats(),
 							payment.status.into(),
 							(&payment).into(),
@@ -1104,7 +1117,28 @@ impl Wallet {
 			}
 		}
 
-		for (surface_id, merge) in mpp_payments {
+		for (surface_id, mut merge) in mpp_payments {
+			if let Some(meta) = tx_metadata.get(&surface_id) {
+				if let TxType::MppPayment {
+					finalized,
+					trusted_failed,
+					lightning_failed,
+					trusted_fee_msat,
+					lightning_fee_msat,
+					preimage,
+					..
+				} = meta.ty
+				{
+					merge.apply_persisted_state(
+						finalized,
+						trusted_failed,
+						lightning_failed,
+						trusted_fee_msat,
+						lightning_fee_msat,
+						preimage,
+					);
+				}
+			}
 			res.push(merge.into_transaction(surface_id));
 		}
 
@@ -1502,14 +1536,23 @@ impl Wallet {
 
 		let method = PaymentMethod::LightningBolt11(invoice.clone());
 
-		// Avoid the trusted wallet's normal fee estimate here. Cashu obtains estimates by creating
-		// a non-MPP melt quote, and an active full-amount quote can block the partial MPP quote we
-		// need below. If fees make the trusted portion unaffordable, `pay_partial` will fail and the
-		// caller will continue through the normal fallback order.
-		let trusted_portion = trusted_balance;
-		if trusted_portion == Amount::ZERO || trusted_portion >= amount {
+		if trusted_balance == Amount::ZERO || trusted_balance >= amount {
 			// Either the trusted wallet can't contribute, or it could cover the whole payment on
 			// its own (which should have been handled earlier); there is nothing to split.
+			return Err(WalletError::LdkNodeFailure(NodeError::InsufficientFunds));
+		}
+
+		// Cheap pre-check before probing the trusted wallet: even with zero trusted fees, the
+		// lightning wallet must at least cover `amount - trusted_balance`.
+		if amount.saturating_sub(trusted_balance) > ln_lightning_balance {
+			return Err(WalletError::LdkNodeFailure(NodeError::InsufficientFunds));
+		}
+
+		// Size the trusted portion downward to leave headroom for trusted fee reserves and input
+		// fees before computing `ln_portion` or dispatching either leg.
+		let trusted_portion =
+			self.inner.trusted.max_partial_payment_amount(invoice.clone(), trusted_balance).await?;
+		if trusted_portion == Amount::ZERO || trusted_portion >= amount {
 			return Err(WalletError::LdkNodeFailure(NodeError::InsufficientFunds));
 		}
 		let ln_portion = amount.saturating_sub(trusted_portion);
@@ -1532,11 +1575,12 @@ impl Wallet {
 		let payment_hash = invoice.payment_hash();
 		self.inner.event_queue.begin_mpp_setup(payment_hash).await;
 
-		// Pay the trusted portion first; the receiver will hold it until the lightning portion
-		// arrives to complete the MPP. We surface the combined payment under the trusted leg's id.
-		let trusted_id =
-			match self.inner.trusted.pay_partial(invoice.clone(), trusted_portion).await {
-				Ok(id) => id,
+		// Prepare the trusted leg synchronously first (validating fees and reserving proofs).
+		// For two-phase implementations (Cashu), network submission waits for `confirm()` below so
+		// a synchronous failure in `pay_bolt11_underpaying` cancels cleanly with no orphaned leg.
+		let prepared_trusted =
+			match self.inner.trusted.prepare_pay_partial(invoice.clone(), trusted_portion).await {
+				Ok(prepared) => prepared,
 				Err(e) => {
 					if let Err(queue_err) =
 						self.inner.event_queue.finish_mpp_setup(payment_hash).await
@@ -1549,28 +1593,37 @@ impl Wallet {
 					return Err(e.into());
 				},
 			};
-		let surface_id = PaymentId::Trusted(trusted_id);
+		let surface_id = PaymentId::Trusted(prepared_trusted.payment_id);
 
 		// Then pay the remainder from the lightning wallet over the same payment hash.
 		let ln_id = match self.inner.ln_wallet.pay_bolt11_underpaying(invoice, ln_portion) {
 			Ok(id) => id,
 			Err(e) => {
 				log_error!(self.inner.logger, "Failed to send lightning MPP portion: {e:?}");
-				// The trusted leg is already in flight but there will be no lightning leg to
-				// complete the MPP. Record it as a plain payment so its eventual (failed) terminal
-				// event surfaces normally rather than waiting on a sibling leg that never comes.
-				self.inner
-					.tx_metadata
-					.insert(
-						surface_id,
-						TxMetadata {
-							ty: TxType::Payment {
-								ty: PaymentType::OutgoingLightningBolt11 { payment_preimage: None },
+				let was_two_phase = prepared_trusted.is_two_phase();
+				prepared_trusted.cancel();
+				if !was_two_phase {
+					// The trusted leg is already in flight but there will be no lightning leg to
+					// complete the MPP. Record it as a plain payment so its eventual (failed)
+					// terminal event surfaces normally rather than waiting on a sibling leg that
+					// never comes.
+					self.inner
+						.tx_metadata
+						.insert(
+							surface_id,
+							TxMetadata {
+								ty: TxType::Payment {
+									ty: PaymentType::OutgoingLightningBolt11 {
+										payment_preimage: None,
+									},
+								},
+								time: SystemTime::now()
+									.duration_since(SystemTime::UNIX_EPOCH)
+									.unwrap(),
 							},
-							time: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap(),
-						},
-					)
-					.await;
+						)
+						.await;
+				}
 				if let Err(queue_err) = self.inner.event_queue.finish_mpp_setup(payment_hash).await
 				{
 					log_error!(
@@ -1597,11 +1650,15 @@ impl Wallet {
 				preimage: None,
 				failed: false,
 				finalized: false,
+				trusted_failed: None,
+				lightning_failed: None,
 			},
 			time: SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap(),
 		};
 		self.inner.tx_metadata.insert(surface_id, mpp_metadata()).await;
 		self.inner.tx_metadata.upsert(PaymentId::SelfCustodial(ln_id.0), mpp_metadata()).await;
+		// Both legs' metadata are persisted; now commit the prepared trusted melt.
+		prepared_trusted.confirm();
 		if let Err(queue_err) = self.inner.event_queue.finish_mpp_setup(payment_hash).await {
 			log_error!(self.inner.logger, "Failed to replay pending MPP events: {queue_err}");
 		}
@@ -1741,6 +1798,102 @@ impl Wallet {
 	pub fn sync_ln_wallet(&self) -> Result<(), WalletError> {
 		self.inner.ln_wallet.inner.ldk_node.sync_wallets()?;
 		Ok(())
+	}
+}
+
+/// Reconciles any unfinalized `MppPayment` entries on startup against persisted trusted and
+/// lightning payment states. This ensures a payment whose Cashu melt was recovered or compensated
+/// during `Cashu::init` (which emits no events) still emits its combined terminal event once both
+/// legs have resolved.
+async fn reconcile_unfinalized_mpp_payments(
+	trusted: &Arc<Box<DynTrustedWalletInterface>>, ln_wallet: &Arc<LightningWallet>,
+	tx_metadata: &TxMetadataStore, event_queue: &EventQueue, logger: &Logger,
+) {
+	let unfinalized: Vec<(
+		PaymentId,
+		[u8; 32],
+		bool, // trusted_needs_reconcile
+		bool, // lightning_needs_reconcile
+	)> = {
+		let map = tx_metadata.read();
+		map.iter()
+			.filter_map(|(id, meta)| match meta.ty {
+				TxType::MppPayment {
+					surface_id,
+					lightning_leg,
+					finalized: false,
+					trusted_fee_msat,
+					lightning_fee_msat,
+					trusted_failed,
+					lightning_failed,
+					..
+				} if *id == surface_id => {
+					let trusted_done = trusted_fee_msat.is_some() || trusted_failed == Some(true);
+					let lightning_done =
+						lightning_fee_msat.is_some() || lightning_failed == Some(true);
+					Some((surface_id, lightning_leg, !trusted_done, !lightning_done))
+				},
+				_ => None,
+			})
+			.collect()
+	};
+
+	if unfinalized.is_empty() {
+		return;
+	}
+
+	let trusted_payments = match trusted.list_payments().await {
+		Ok(payments) => Some(payments),
+		Err(e) => {
+			log_warn!(logger, "Failed to list trusted payments during MPP reconciliation: {e:?}");
+			None
+		},
+	};
+	let ln_payments = ln_wallet.list_payments();
+
+	for (surface_id, lightning_leg, trusted_needs, ln_needs) in unfinalized {
+		if trusted_needs {
+			if let Some(ref payments) = trusted_payments {
+				let trusted_outcome =
+					match payments.iter().find(|p| PaymentId::Trusted(p.id) == surface_id) {
+						Some(p) => match p.status {
+							TxStatus::Completed => Some(Some((p.fee.milli_sats(), [0u8; 32]))),
+							TxStatus::Failed => Some(None),
+							TxStatus::Pending => None,
+						},
+						// No record in trusted wallet after startup recovery completed: it did not
+						// settle and is no longer pending (e.g. compensated before submission).
+						None => Some(None),
+					};
+				if let Some(outcome) = trusted_outcome {
+					if let Err(e) = event_queue.reconcile_mpp_leg(surface_id, outcome).await {
+						log_error!(logger, "Failed to reconcile trusted MPP leg {surface_id}: {e}");
+					}
+				}
+			}
+		}
+
+		if ln_needs {
+			let ln_id = PaymentId::SelfCustodial(lightning_leg);
+			if let Some(p) = ln_payments.iter().find(|p| p.id.0 == lightning_leg) {
+				let ln_outcome = match p.status {
+					ldk_node::payment::PaymentStatus::Succeeded => {
+						let preimage = match p.kind {
+							PaymentKind::Bolt11 { preimage: Some(pre), .. } => pre.0,
+							_ => [0u8; 32],
+						};
+						Some(Some((p.fee_paid_msat.unwrap_or(0), preimage)))
+					},
+					ldk_node::payment::PaymentStatus::Failed => Some(None),
+					ldk_node::payment::PaymentStatus::Pending => None,
+				};
+				if let Some(outcome) = ln_outcome {
+					if let Err(e) = event_queue.reconcile_mpp_leg(ln_id, outcome).await {
+						log_error!(logger, "Failed to reconcile lightning MPP leg {ln_id}: {e}");
+					}
+				}
+			}
+		}
 	}
 }
 
