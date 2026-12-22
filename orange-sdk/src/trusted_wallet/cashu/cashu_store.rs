@@ -1562,7 +1562,8 @@ mod tests {
 	impl KVStore for ProofTestStore {
 		fn read(
 			&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
-		) -> impl std::future::Future<Output = Result<Vec<u8>, io::Error>> + Send + 'static {
+		) -> impl std::future::Future<Output = Result<Vec<u8>, io::Error>> + Send + 'static
+		{
 			let blob = if Self::is_proof_blob(primary_namespace, secondary_namespace, key) {
 				self.proof_blob.lock().unwrap().clone()
 			} else {
@@ -1598,7 +1599,8 @@ mod tests {
 
 		fn list(
 			&self, _primary_namespace: &str, _secondary_namespace: &str,
-		) -> impl std::future::Future<Output = Result<Vec<String>, io::Error>> + Send + 'static {
+		) -> impl std::future::Future<Output = Result<Vec<String>, io::Error>> + Send + 'static
+		{
 			ready(Ok(Vec::new()))
 		}
 	}

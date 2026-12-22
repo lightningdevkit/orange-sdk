@@ -653,7 +653,8 @@ mod tests {
 
 		fn list_async(
 			&self, p: &str, s: &str,
-		) -> Pin<Box<dyn Future<Output = Result<Vec<String>, io::Error>> + Send + 'static>> {
+		) -> Pin<Box<dyn Future<Output = Result<Vec<String>, io::Error>> + Send + 'static>>
+		{
 			self.0.list_async(p, s)
 		}
 

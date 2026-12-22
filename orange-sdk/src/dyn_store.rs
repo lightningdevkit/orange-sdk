@@ -77,7 +77,8 @@ where
 
 	fn list_paginated_async(
 		&self, p: &str, s: &str, page_token: Option<PageToken>,
-	) -> Pin<Box<dyn Future<Output = Result<PaginatedListResponse, io::Error>> + Send + 'static>> {
+	) -> Pin<Box<dyn Future<Output = Result<PaginatedListResponse, io::Error>> + Send + 'static>>
+	{
 		Box::pin(<T as PaginatedKVStore>::list_paginated(self, p, s, page_token))
 	}
 }
@@ -275,7 +276,8 @@ mod tests {
 		fn list_paginated(
 			&self, _primary_namespace: &str, _secondary_namespace: &str,
 			_page_token: Option<PageToken>,
-		) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + Send + 'static {
+		) -> impl Future<Output = Result<PaginatedListResponse, io::Error>> + Send + 'static
+		{
 			ready(Ok(PaginatedListResponse { keys: Vec::new(), next_page_token: None }))
 		}
 	}
