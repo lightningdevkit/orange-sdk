@@ -609,7 +609,7 @@ impl Cashu {
 		let mut npub: Option<String> = None;
 
 		if let Some(ref url) = npubcash_url {
-			npub = Some(Self::derive_npub(&seed).map_err(|e| {
+			npub = Some(Self::npub_from_wallet(&cashu_wallet).map_err(|e| {
 				InitFailure::TrustedFailure(TrustedError::WalletOperationFailed(format!(
 					"Failed to derive npub: {e}"
 				)))
@@ -682,20 +682,16 @@ impl Cashu {
 		})
 	}
 
-	/// Derive the npub (bech32-encoded Nostr public key) from the wallet seed.
-	///
-	/// Uses the same derivation as CDK's `derive_npubcash_keys`: the first 32 bytes
-	/// of the seed as a secp256k1 secret key, then bech32-encodes the x-only public key.
-	fn derive_npub(seed: &[u8; 64]) -> Result<String, String> {
+	/// Derive the npub (bech32-encoded Nostr public key) from CDK's NIP-06 NpubCash keys.
+	fn npub_from_wallet(cashu_wallet: &Wallet) -> Result<String, String> {
 		use ldk_node::bitcoin::bech32::{Bech32, Hrp, encode};
-		use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
 
-		let sk =
-			SecretKey::from_slice(&seed[..32]).map_err(|e| format!("Invalid secret key: {e}"))?;
-		let secp = Secp256k1::new();
-		let (xonly, _) = sk.public_key(&secp).x_only_public_key();
+		let keys = cashu_wallet
+			.get_npubcash_keys()
+			.map_err(|e| format!("Failed to get npub.cash keys: {e}"))?;
+		let xonly_bytes = keys.public_key().to_bytes();
 		let hrp = Hrp::parse("npub").expect("valid hrp");
-		encode::<Bech32>(hrp, &xonly.serialize()).map_err(|e| format!("bech32 encode: {e}"))
+		encode::<Bech32>(hrp, &xonly_bytes).map_err(|e| format!("bech32 encode: {e}"))
 	}
 
 	/// Executes a previously-created melt quote in a background task, emitting a
@@ -1041,5 +1037,61 @@ fn convert_amount(cdk_amount: CdkAmount, unit: &CurrencyUnit) -> Result<Amount, 
 		unit => {
 			Err(TrustedError::Other(format!("Unsupported currency unit {unit} for Cashu wallet")))
 		},
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use ldk_node::bitcoin::bech32::{Bech32, Hrp, encode};
+	use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
+	use ldk_node::io::sqlite_store::SqliteStore;
+
+	fn test_sqlite_store(name: &str) -> (std::path::PathBuf, Arc<dyn DynStore>) {
+		let path = std::env::temp_dir().join(format!(
+			"orange-sdk-cashu-{name}-{}",
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		));
+		let store = SqliteStore::new(path.clone(), Some("orange.sqlite".to_string()), None)
+			.expect("sqlite store");
+		(path, Arc::new(store))
+	}
+
+	#[tokio::test]
+	async fn npub_from_wallet_matches_cdk_nip06_and_differs_from_legacy_seed_prefix() {
+		let (path, store) = test_sqlite_store("npub-nip06");
+		let db = Arc::new(CashuKvDatabase::new(Arc::clone(&store)).await.unwrap());
+		let seed = [0x11u8; 64];
+		let wallet =
+			Wallet::new("https://mint.example.com", CurrencyUnit::Sat, db, seed, None).unwrap();
+
+		let npub = Cashu::npub_from_wallet(&wallet).unwrap();
+
+		// Expected NIP-06 npub derived by CDK 0.18.3
+		let expected_sk = cdk::wallet::derive_npubcash_secret_key_from_seed(&seed).unwrap();
+		let secp = Secp256k1::new();
+		let (expected_xonly, _) = SecretKey::from_slice(&expected_sk.to_secret_bytes())
+			.unwrap()
+			.public_key(&secp)
+			.x_only_public_key();
+		let hrp = Hrp::parse("npub").unwrap();
+		let expected_npub = encode::<Bech32>(hrp, &expected_xonly.serialize()).unwrap();
+
+		// Legacy &seed[..32] npub that orange-sdk previously advertised
+		let (legacy_xonly, _) = SecretKey::from_slice(&seed[..32])
+			.unwrap()
+			.public_key(&secp)
+			.x_only_public_key();
+		let legacy_npub = encode::<Bech32>(hrp, &legacy_xonly.serialize()).unwrap();
+
+		assert_eq!(npub, expected_npub);
+		assert_ne!(npub, legacy_npub);
+
+		drop(wallet);
+		drop(store);
+		std::fs::remove_dir_all(path).unwrap();
 	}
 }
