@@ -8,8 +8,8 @@ use crate::trusted_wallet::{Payment, TrustedError, TrustedWalletInterface};
 use crate::{Event, EventQueue, InitFailure, Seed, WalletConfig};
 
 use crate::dyn_store::DynStore;
-use ldk_node::bitcoin::hashes::Hash;
 use ldk_node::bitcoin::hashes::sha256::Hash as Sha256;
+use ldk_node::bitcoin::hashes::{Hash, HashEngine};
 use ldk_node::bitcoin::hex::FromHex;
 use ldk_node::lightning::util::logger::Logger as _;
 use ldk_node::lightning::{log_error, log_info, log_warn};
@@ -23,7 +23,7 @@ use cdk::amount::SplitTarget;
 use cdk::nuts::MeltOptions;
 use cdk::nuts::nut00::PaymentMethod as CdkPaymentMethod;
 use cdk::nuts::nut23::Amountless;
-use cdk::nuts::{CurrencyUnit, MeltQuoteState};
+use cdk::nuts::{CurrencyUnit, MeltQuoteState, Proof};
 use cdk::wallet::MintQuote;
 use cdk::wallet::Wallet;
 use cdk::wallet::types::{Transaction, TransactionDirection, TransactionStatus};
@@ -704,6 +704,7 @@ impl Cashu {
 		&self, quote_id: String, payment_id: [u8; 32], payment_hash: Option<PaymentHash>,
 	) {
 		let cashu_wallet = Arc::clone(&self.cashu_wallet);
+		let unit = self.unit.clone();
 		let logger = Arc::clone(&self.logger);
 		let event_queue = Arc::clone(&self.event_queue);
 		let tx_metadata = self.tx_metadata.clone();
@@ -795,13 +796,22 @@ impl Cashu {
 								);
 							}
 
-							let fee_paid_sat: u64 = res.fee_paid().into();
+							let fee_paid_msat = match melt_fee_paid_msat(res.fee_paid(), &unit) {
+								Ok(fee_msat) => Some(fee_msat),
+								Err(e) => {
+									log_error!(
+										logger,
+										"Failed to convert fee paid for quote {quote_id}: {e:?}"
+									);
+									None
+								},
+							};
 							let _ = event_queue
 								.add_event(Event::PaymentSuccessful {
 									payment_id,
 									payment_hash: hash,
 									payment_preimage,
-									fee_paid_msat: Some(fee_paid_sat * 1_000), // convert to msats
+									fee_paid_msat,
 								})
 								.await;
 
@@ -943,27 +953,27 @@ impl Cashu {
 				mint_quote.id
 			);
 
-			// Convert quote ID to a 32-byte payment ID
-			let payment_id = Self::id_to_32_byte_array(&mint_quote.id);
+			let event = match mint_quote_received_event(&mint_quote, &proofs) {
+				Ok(event) => event,
+				Err(e) => {
+					log_error!(
+						logger,
+						"Failed to build PaymentReceived event for mint quote {}: {e:?}",
+						mint_quote.id
+					);
+					continue;
+				},
+			};
 
-			// Parse the invoice to get the payment hash
-			// todo this won't work for bolt12
-			let invoice = Bolt11Invoice::from_str(&mint_quote.request).map_err(|e| {
-				TrustedError::Other(format!("Failed to parse invoice from mint quote: {e}"))
-			})?;
-			let hash = invoice.payment_hash();
-
-			// Send a PaymentReceived event
-			event_queue
-				.add_event(Event::PaymentReceived {
-					payment_id: PaymentId::Trusted(payment_id),
-					payment_hash: hash,
-					amount_msat: u64::from(mint_quote.amount.unwrap_or_default()) * 1_000, /* convert to msats */
-					custom_records: vec![],
-					lsp_fee_msats: None,
-				})
-				.await
-				.map_err(|e| TrustedError::Other(format!("Failed to add event: {e}")))?;
+			// Send a PaymentReceived event; log and keep monitoring reusable quotes if queueing fails.
+			if let Err(e) = event_queue.add_event(event).await {
+				log_error!(
+					logger,
+					"Failed to add PaymentReceived event for mint quote {}: {e}",
+					mint_quote.id
+				);
+				continue;
+			}
 
 			log_info!(logger, "Sent PaymentReceived event for mint quote: {}", mint_quote.id);
 		}
@@ -1040,12 +1050,63 @@ fn convert_amount(cdk_amount: CdkAmount, unit: &CurrencyUnit) -> Result<Amount, 
 	}
 }
 
+fn melt_fee_paid_msat(fee_paid: CdkAmount, unit: &CurrencyUnit) -> Result<u64, TrustedError> {
+	Ok(convert_amount(fee_paid, unit)?.milli_sats())
+}
+
+fn mint_quote_received_event(
+	mint_quote: &MintQuote, proofs: &[Proof],
+) -> Result<Event, TrustedError> {
+	let payment_id = Cashu::id_to_32_byte_array(&mint_quote.id);
+
+	let minted_amount = proofs
+		.iter()
+		.try_fold(CdkAmount::ZERO, |acc, proof| acc.checked_add(proof.amount))
+		.ok_or(TrustedError::AmountError)?;
+	let amount_msat = convert_amount(minted_amount, &mint_quote.unit)?.milli_sats();
+
+	let payment_hash = if mint_quote.payment_method == CdkPaymentMethod::BOLT11 {
+		let invoice = Bolt11Invoice::from_str(&mint_quote.request).map_err(|e| {
+			TrustedError::Other(format!("Failed to parse invoice from mint quote: {e}"))
+		})?;
+		invoice.payment_hash()
+	} else {
+		// Reusable BOLT 12 offers and other non-BOLT 11 mint quotes do not embed a Lightning
+		// payment hash in `mint_quote.request`. Derive a domain-separated, length-prefixed
+		// synthetic hash from the quote id and minted proofs (note: not a Lightning payment hash)
+		// so each payment on a reusable offer is distinct and the monitoring stream stays alive.
+		const BOLT12_PAYMENT_HASH_DOMAIN: &[u8] = b"orange-sdk:cashu-bolt12-payment-hash:v1";
+		let mut engine = Sha256::engine();
+		engine.input(BOLT12_PAYMENT_HASH_DOMAIN);
+		engine.input(&(mint_quote.id.len() as u64).to_be_bytes());
+		engine.input(mint_quote.id.as_bytes());
+		engine.input(&(proofs.len() as u64).to_be_bytes());
+		for proof in proofs {
+			let secret = proof.secret.as_bytes();
+			engine.input(&(secret.len() as u64).to_be_bytes());
+			engine.input(secret);
+		}
+		PaymentHash(Sha256::from_engine(engine).to_byte_array())
+	};
+
+	Ok(Event::PaymentReceived {
+		payment_id: PaymentId::Trusted(payment_id),
+		payment_hash,
+		amount_msat,
+		custom_records: vec![],
+		lsp_fee_msats: None,
+	})
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use cdk::nuts::{Id, PublicKey as CdkPublicKey};
+	use cdk::secret::Secret;
 	use ldk_node::bitcoin::bech32::{Bech32, Hrp, encode};
 	use ldk_node::bitcoin::secp256k1::{Secp256k1, SecretKey};
 	use ldk_node::io::sqlite_store::SqliteStore;
+	use ldk_node::lightning_invoice::{Currency, InvoiceBuilder};
 
 	fn test_sqlite_store(name: &str) -> (std::path::PathBuf, Arc<dyn DynStore>) {
 		let path = std::env::temp_dir().join(format!(
@@ -1058,6 +1119,33 @@ mod tests {
 		let store = SqliteStore::new(path.clone(), Some("orange.sqlite".to_string()), None)
 			.expect("sqlite store");
 		(path, Arc::new(store))
+	}
+
+	fn dummy_bolt11(amount_msat: Option<u64>, payment_hash: [u8; 32]) -> Bolt11Invoice {
+		let secp = Secp256k1::new();
+		let sk = SecretKey::from_slice(&[7u8; 32]).unwrap();
+		let mut builder = InvoiceBuilder::new(Currency::Regtest)
+			.description("test".to_string())
+			.payment_hash(PaymentHash(payment_hash))
+			.payment_secret(ldk_node::lightning_types::payment::PaymentSecret([9u8; 32]))
+			.current_timestamp()
+			.min_final_cltv_expiry_delta(144);
+		if let Some(msat) = amount_msat {
+			builder = builder.amount_milli_satoshis(msat);
+		}
+		builder.build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &sk)).unwrap()
+	}
+
+	fn dummy_proof(amount: u64, secret: &str) -> Proof {
+		let sk = SecretKey::from_slice(&[3u8; 32]).unwrap();
+		let secp = Secp256k1::new();
+		let pk = CdkPublicKey::from_slice(&sk.public_key(&secp).serialize()).unwrap();
+		Proof::new(
+			CdkAmount::from(amount),
+			Id::from_str("009a1f293253e41e").unwrap(),
+			Secret::new(secret.to_string()),
+			pk,
+		)
 	}
 
 	#[tokio::test]
@@ -1093,5 +1181,102 @@ mod tests {
 		drop(wallet);
 		drop(store);
 		std::fs::remove_dir_all(path).unwrap();
+	}
+
+	#[test]
+	fn melt_fee_paid_msat_respects_currency_unit() {
+		assert_eq!(melt_fee_paid_msat(CdkAmount::from(5), &CurrencyUnit::Sat).unwrap(), 5_000);
+		assert_eq!(melt_fee_paid_msat(CdkAmount::from(5_000), &CurrencyUnit::Msat).unwrap(), 5_000);
+	}
+
+	#[test]
+	fn mint_quote_received_event_uses_proof_amounts_and_unit_for_bolt11_and_bolt12() {
+		let payment_hash = [0xabu8; 32];
+		let invoice = dummy_bolt11(Some(250_000), payment_hash);
+		let mint_url: cdk::mint_url::MintUrl = "https://mint.example.com".parse().unwrap();
+
+		// Sat BOLT11 quote: 200 + 50 sats = 250_000 msats
+		let sat_quote = MintQuote {
+			id: "quote-sat-bolt11".to_string(),
+			mint_url: mint_url.clone(),
+			payment_method: CdkPaymentMethod::BOLT11,
+			amount: Some(CdkAmount::from(250)),
+			unit: CurrencyUnit::Sat,
+			request: invoice.to_string(),
+			state: cdk::nuts::MintQuoteState::Paid,
+			expiry: u64::MAX,
+			secret_key: None,
+			amount_issued: CdkAmount::ZERO,
+			amount_paid: CdkAmount::from(250),
+			updated_at: 0,
+			estimated_blocks: None,
+			used_by_operation: None,
+			version: 0,
+		};
+		let sat_proofs = vec![dummy_proof(200, "s1"), dummy_proof(50, "s2")];
+		let sat_event = mint_quote_received_event(&sat_quote, &sat_proofs).unwrap();
+		assert_eq!(
+			sat_event,
+			Event::PaymentReceived {
+				payment_id: PaymentId::Trusted(Cashu::id_to_32_byte_array("quote-sat-bolt11")),
+				payment_hash: PaymentHash(payment_hash),
+				amount_msat: 250_000,
+				custom_records: vec![],
+				lsp_fee_msats: None,
+			}
+		);
+
+		// Msat BOLT11 quote: 250_000 msats must NOT be inflated by 1,000x.
+		let mut msat_quote = sat_quote.clone();
+		msat_quote.unit = CurrencyUnit::Msat;
+		msat_quote.amount = Some(CdkAmount::from(250_000));
+		let msat_proofs = vec![dummy_proof(200_000, "m1"), dummy_proof(50_000, "m2")];
+		let msat_event = mint_quote_received_event(&msat_quote, &msat_proofs).unwrap();
+		assert_eq!(
+			msat_event,
+			Event::PaymentReceived {
+				payment_id: PaymentId::Trusted(Cashu::id_to_32_byte_array("quote-sat-bolt11")),
+				payment_hash: PaymentHash(payment_hash),
+				amount_msat: 250_000,
+				custom_records: vec![],
+				lsp_fee_msats: None,
+			}
+		);
+
+		// Reusable amountless BOLT12 offer quote: must not parse as BOLT11 and must emit exact
+		// minted proof amount with distinct hashes per payment.
+		let bolt12_quote = MintQuote {
+			id: "quote-bolt12".to_string(),
+			mint_url,
+			payment_method: CdkPaymentMethod::BOLT12,
+			amount: None,
+			unit: CurrencyUnit::Msat,
+			request: "lno1qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzrcgqgn3qzsyvfkx2myq"
+				.to_string(),
+			state: cdk::nuts::MintQuoteState::Paid,
+			expiry: u64::MAX,
+			secret_key: None,
+			amount_issued: CdkAmount::ZERO,
+			amount_paid: CdkAmount::ZERO,
+			updated_at: 0,
+			estimated_blocks: None,
+			used_by_operation: None,
+			version: 0,
+		};
+		let batch1 = vec![dummy_proof(12_345, "b12-1")];
+		let batch2 = vec![dummy_proof(67_890, "b12-2")];
+		let ev1 = mint_quote_received_event(&bolt12_quote, &batch1).unwrap();
+		let ev2 = mint_quote_received_event(&bolt12_quote, &batch2).unwrap();
+		match (ev1, ev2) {
+			(
+				Event::PaymentReceived { amount_msat: a1, payment_hash: h1, .. },
+				Event::PaymentReceived { amount_msat: a2, payment_hash: h2, .. },
+			) => {
+				assert_eq!(a1, 12_345);
+				assert_eq!(a2, 67_890);
+				assert_ne!(h1, h2);
+			},
+			other => panic!("unexpected events: {other:?}"),
+		}
 	}
 }
